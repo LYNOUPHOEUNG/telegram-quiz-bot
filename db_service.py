@@ -1,0 +1,924 @@
+"""
+Database Service Layer for Telegram Quiz Bot.
+Manages Google Sheets connectivity using gspread and oauth2client,
+with automatic tab and header initialization, default seeds, and dynamic caching.
+"""
+
+import os
+import sys
+import time
+import json
+import logging
+import threading
+import warnings
+from datetime import datetime
+from typing import Dict, List, Optional, Any, Tuple
+from dotenv import load_dotenv
+
+# Suppress Google API library deprecation warnings for cleaner runtime logs
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import gspread
+from oauth2client.service_account import ServiceAccountCredentials
+
+# Load environment variables
+load_dotenv()
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] (%(name)s) %(message)s"
+)
+logger = logging.getLogger("db_service")
+
+# Thread lock for concurrent Google Sheets access
+_db_lock = threading.Lock()
+
+# Constants
+DEFAULT_SHEET_NAME = os.getenv("GOOGLE_SHEET_NAME", "Telegram_Quiz_DB")
+CREDENTIALS_FILE = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "credentials.json")
+
+# Sheet Tab Definitions
+SHEET_TABS = {
+    "Settings": ["Key", "Value"],
+    "Users": ["User_ID", "Username", "Full_Name", "Date_Joined", "Total_Played", "Score"],
+    "Requests": ["User_ID", "Username", "Topic_Requested", "Date"],
+    "Fallback_Quizzes": [
+        "Category", "Question", "Option_A", "Option_B",
+        "Option_C", "Option_D", "Correct_Index", "Explanation"
+    ]
+}
+
+# Default settings to seed
+DEFAULT_SETTINGS = {
+    "TELEGRAM_BOT_TOKEN": os.getenv("TELEGRAM_BOT_TOKEN", ""),
+    "GEMINI_API_KEY": os.getenv("GEMINI_API_KEY", ""),
+    "GEMINI_MODEL": os.getenv("GEMINI_MODEL", "gemini-3.5-flash"),
+    "AUTO_QUIZ_ENABLED": "false",
+    "AUTO_QUIZ_INTERVAL_HOURS": "2",
+    "AUTO_QUIZ_CATEGORY": "📚 ចំណេះដឹងទូទៅ"
+}
+
+# Seed Fallback Quizzes (Culturally localized Khmer quizzes covering all 9 categories)
+DEFAULT_FALLBACK_QUIZZES = [
+    [
+        "🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)",
+        "តើសាលាភូមិន្ទរដ្ឋបាល (ស.ភ.រ) បច្ចុប្បន្នស្ថិតនៅក្រោមអាណាព្យាបាលរបស់ក្រសួងណា?",
+        "ក្រសួងមហាផ្ទៃ",
+        "ក្រសួងមុខងារសាធារណៈ",
+        "ក្រសួងអប់រំ យុវជន និងកីឡា",
+        "ក្រសួងយុត្តិធម៌",
+        1,
+        "សាលាភូមិន្ទរដ្ឋបាលគឺជាគ្រឹះស្ថានសាធារណៈរដ្ឋបាលស្ថិតក្រោមការគ្រប់គ្រងរបស់ក្រសួងមុខងារសាធារណៈ។"
+    ],
+    [
+        "🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)",
+        "យោងតាមសហលក្ខន្តិកៈមន្ត្រីរាជការស៊ីវិល តើក្របខណ្ឌមន្ត្រីរាជការត្រូវបានបែងចែកជាប៉ុន្មានប្រភេទធំៗ?",
+        "២ ប្រភេទ (ក, ខ)",
+        "៣ ប្រភេទ (ក, ខ, គ)",
+        "៤ ប្រភេទ (ក, ខ, គ, ឃ)",
+        "៥ ប្រភេទ",
+        1,
+        "មន្ត្រីរាជការស៊ីវិលត្រូវបានបែងចែកជា ៣ ប្រភេទធំៗ គឺប្រភេទ ក (ឧត្តម), ប្រភេទ ខ (មធ្យម) និងប្រភេទ គ (ក្រោម)។"
+    ],
+    [
+        "🗿 ប្រវត្តិសាស្ត្រខ្មែរ",
+        "តើប្រាសាទអង្គរវត្តត្រូវបានកសាងឡើងក្នុងរជ្ជកាលព្រះមហាក្សត្រអង្គណា?",
+        "ព្រះបាទជ័យវរ្ម័នទី ៧",
+        "ព្រះបាទសូរ្យវរ្ម័នទី ២",
+        "ព្រះបាទយសោវរ្ម័នទី ១",
+        "ព្រះបាទឥន្ទ្រវរ្ម័នទី ១",
+        1,
+        "ប្រាសាទអង្គរវត្តត្រូវបានកសាងឡើងនៅដើមសតវត្សរ៍ទី ១២ ដោយព្រះបាទសូរ្យវរ្ម័នទី ២ ដើម្បីឧទ្ទិសថ្វាយព្រះវិស្ណុ។"
+    ],
+    [
+        "⚖️ ច្បាប់ និងរដ្ឋបាល",
+        "យោងតាមរដ្ឋធម្មនុញ្ញនៃព្រះរាជាណាចក្រកម្ពុជា តើប្រព័ន្ធគ្រប់គ្រងរដ្ឋជាប្រព័ន្ធអ្វី?",
+        "របបរាជាធិបតេយ្យអាស្រ័យរដ្ឋធម្មនុញ្ញ",
+        "របបសាធារណរដ្ឋប្រធានាធិបតី",
+        "របបសហព័ន្ធ",
+        "របបសង្គមនិយម",
+        0,
+        "មាត្រា ១ នៃរដ្ឋធម្មនុញ្ញចែងថា ប្រទេសកម្ពុជាជារាជាណាចក្រ ដែលព្រះមហាក្សត្រទ្រង់គ្រងរាជ្យ ប៉ុន្តែមិនកាន់អំណាចឡើយ តាមរបបរាជាធិបតេយ្យអាស្រ័យរដ្ឋធម្មនុញ្ញ។"
+    ],
+    [
+        "🏛️ ភូមិវិទ្យាកម្ពុជា",
+        "តើភ្នំដែលខ្ពស់ជាងគេបំផុតនៅក្នុងព្រះរាជាណាចក្រកម្ពុជាមានឈ្មោះអ្វី?",
+        "ភ្នំបូកគោ",
+        "ភ្នំគូលែន",
+        "ភ្នំឱរ៉ាល់",
+        "ភ្នំត្បែង",
+        2,
+        "ភ្នំឱរ៉ាល់ គឺជាកំពូលភ្នំដែលខ្ពស់ជាងគេបំផុតនៅកម្ពុជា ដែលមានកម្ពស់ ១៨១៣ ម៉ែត្រ ស្ថិតនៅក្នុងខេត្តកំពង់ស្ពឺ។"
+    ],
+    [
+        "📖 អក្សរសាស្ត្រ និងវប្បធម៌",
+        "តើអ្នកនិពន្ធរឿង 'ទុំទាវ' ដ៏ល្បីល្បាញក្នុងអក្សរសិល្ប៍ខ្មែរគឺជានរណា?",
+        "ភិក្ខុ សោម",
+        "ក្រម ង៉ុយ",
+        "ព្រះបាទអង្គឌួង",
+        "លោក នូ ហាច",
+        0,
+        "រឿងទុំទាវជាស្នាដៃអក្សរសិល្ប៍ខ្មែរដ៏ប្រណីត បែបពាក្យកាព្យ ដែលត្រូវបាននិពន្ធឡើងដោយភិក្ខុ សោម នៅឆ្នាំ ១៩១៥។"
+    ],
+    [
+        "💻 វិទ្យាសាស្ត្រ និងបច្ចេកវិទ្យា",
+        "តើពាក្យកាត់ 'AI' នៅក្នុងវិស័យបច្ចេកវិទ្យាទំនើបតំណាងឱ្យអ្វី?",
+        "Automated Internet",
+        "Artificial Intelligence",
+        "Advanced Information",
+        "Applied Interface",
+        1,
+        "AI តំណាងឱ្យ Artificial Intelligence ឬ 'បញ្ញាសិប្បនិម្មិត' ដែលជាបច្ចេកវិទ្យាបង្កើតប្រព័ន្ធឆ្លាតវៃដូចមនុស្ស។"
+    ],
+    [
+        "🌏 អាស៊ាន និងពិភពលោក",
+        "តើប្រទេសកម្ពុជាបានចូលជាសមាជិកពេញសិទ្ធិនៃសមាគមប្រជាជាតិអាស៊ីអាគ្នេយ៍ (ASEAN) នៅឆ្នាំណា?",
+        "ឆ្នាំ ១៩៩៧",
+        "ឆ្នាំ ១៩៩៨",
+        "ឆ្នាំ ១៩៩៩",
+        "ឆ្នាំ ២០០០",
+        2,
+        "កម្ពុជាបានចូលជាសមាជិកពេញសិទ្ធិទី ១០ នៃសមាគមអាស៊ានជាផ្លូវការនៅថ្ងៃទី ៣០ ខែមេសា ឆ្នាំ ១៩៩៩ នៅទីក្រុងហាណូយ។"
+    ],
+    [
+        "📚 ចំណេះដឹងទូទៅ",
+        "តើបឹងទន្លេសាបជាបឹងទឹកសាបធំបំផុតនៅក្នុងតំបន់ណា?",
+        "អាស៊ីបូព៌ា",
+        "អាស៊ីខាងត្បូង",
+        "អាស៊ីអាគ្នេយ៍",
+        "អាស៊ីកណ្តាល",
+        2,
+        "បឹងទន្លេសាបគឺជាបឹងទឹកសាបធំជាងគេបង្អស់នៅក្នុងតំបន់អាស៊ីអាគ្នេយ៍ ដែលមានប្រព័ន្ធអេកូឡូស៊ីសម្បូរបែបបំផុត។"
+    ],
+    [
+        "🎲 សំណួរចម្រុះ",
+        "តើរូបិយប័ណ្ណផ្លូវការរបស់ព្រះរាជាណាចក្រកម្ពុជាមានឈ្មោះអ្វី?",
+        "ដុល្លារ",
+        "បាត",
+        "រៀល",
+        "ដុង",
+        2,
+        "ប្រាក់រៀលគឺជារូបិយប័ណ្ណផ្លូវការរបស់កម្ពុជា ដែលត្រូវបានបោះផ្សាយ និងគ្រប់គ្រងដោយធនាគារជាតិនៃកម្ពុជា។"
+    ]
+]
+
+
+class DatabaseService:
+    """Singleton-like service for Google Sheets database operations."""
+
+    def __init__(self, credentials_path: str = CREDENTIALS_FILE, sheet_name: str = DEFAULT_SHEET_NAME):
+        self.credentials_path = credentials_path
+        self.sheet_name = sheet_name
+        self.client: Optional[gspread.Client] = None
+        self.spreadsheet: Optional[gspread.Spreadsheet] = None
+        self.is_connected = False
+        self.connection_error: Optional[str] = None
+        
+        # High-performance in-memory cache for settings (avoids slow Google Sheets roundtrips)
+        self._settings_cache: Dict[str, str] = {}
+        self._settings_cache_time: float = 0.0
+        self._SETTINGS_TTL: float = 120.0  # 120 seconds TTL
+        
+        # Connect & initialize
+        self.connect()
+
+    def connect(self) -> bool:
+        """Authenticate with Google Sheets API and open the target spreadsheet."""
+        with _db_lock:
+            scope = [
+                "https://spreadsheets.google.com/feeds",
+                "https://www.googleapis.com/auth/drive"
+            ]
+
+            creds = None
+            # 1. Attempt loading from environment variable JSON string (for cloud deployment)
+            json_env = os.getenv("GOOGLE_CREDENTIALS_JSON") or os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
+            if json_env:
+                try:
+                    cred_dict = json.loads(json_env)
+                    creds = ServiceAccountCredentials.from_json_keyfile_dict(cred_dict, scope)
+                    logger.info("Authenticated using GOOGLE_CREDENTIALS_JSON environment variable.")
+                except Exception as json_err:
+                    logger.warning(f"Failed to parse GOOGLE_CREDENTIALS_JSON environment variable: {json_err}")
+
+            # 2. Attempt loading from file path
+            if creds is None:
+                if not os.path.exists(self.credentials_path):
+                    self.connection_error = f"Credentials file '{self.credentials_path}' not found."
+                    logger.warning(self.connection_error)
+                    self.is_connected = False
+                    return False
+                try:
+                    creds = ServiceAccountCredentials.from_json_keyfile_name(self.credentials_path, scope)
+                except Exception as cred_err:
+                    self.connection_error = f"Failed to load credentials from file: {cred_err}"
+                    logger.error(self.connection_error)
+                    self.is_connected = False
+                    return False
+
+            try:
+                self.client = gspread.authorize(creds)
+
+                # Open or auto-create spreadsheet
+                try:
+                    self.spreadsheet = self.client.open(self.sheet_name)
+                    logger.info(f"Opened existing spreadsheet: '{self.sheet_name}'")
+                except gspread.SpreadsheetNotFound:
+                    logger.info(f"Spreadsheet '{self.sheet_name}' not found. Creating a new one...")
+                    self.spreadsheet = self.client.create(self.sheet_name)
+                    logger.info(f"Created new spreadsheet: '{self.sheet_name}' (ID: {self.spreadsheet.id})")
+
+                self.is_connected = True
+                self.connection_error = None
+                self._initialize_sheets_and_headers()
+                return True
+
+            except Exception as e:
+                self.connection_error = str(e)
+                self.is_connected = False
+                logger.error(f"Failed to connect to Google Sheets: {e}", exc_info=True)
+                return False
+
+    def _initialize_sheets_and_headers(self):
+        """Auto-creates missing tabs, sets header columns, and seeds initial values."""
+        if not self.spreadsheet:
+            return
+
+        try:
+            existing_worksheets = {ws.title: ws for ws in self.spreadsheet.worksheets()}
+
+            for tab_name, headers in SHEET_TABS.items():
+                if tab_name not in existing_worksheets:
+                    logger.info(f"Creating worksheet tab: '{tab_name}'")
+                    ws = self.spreadsheet.add_worksheet(title=tab_name, rows=200, cols=len(headers) + 2)
+                    ws.append_row(headers)
+                    existing_worksheets[tab_name] = ws
+                else:
+                    ws = existing_worksheets[tab_name]
+                    # Verify headers if sheet is empty
+                    rows = ws.get_all_values()
+                    if not rows:
+                        logger.info(f"Adding headers to empty tab: '{tab_name}'")
+                        ws.append_row(headers)
+
+            # Auto-delete default 'Sheet1' if our tabs exist and Sheet1 is empty
+            if "Sheet1" in existing_worksheets and len(existing_worksheets) > 1:
+                try:
+                    sheet1 = existing_worksheets["Sheet1"]
+                    if not sheet1.get_all_values():
+                        self.spreadsheet.del_worksheet(sheet1)
+                except Exception:
+                    pass
+
+            # Seed Settings tab
+            self._seed_settings(existing_worksheets["Settings"])
+
+            # Seed Fallback_Quizzes tab
+            self._seed_fallback_quizzes(existing_worksheets["Fallback_Quizzes"])
+
+        except Exception as e:
+            logger.error(f"Error during sheet initialization: {e}", exc_info=True)
+
+    def _seed_settings(self, ws: gspread.Worksheet):
+        """Seed default settings if the Settings tab has no entries."""
+        try:
+            records = ws.get_all_records()
+            existing_keys = {str(r.get("Key")).strip() for r in records if "Key" in r}
+
+            for key, val in DEFAULT_SETTINGS.items():
+                if key not in existing_keys:
+                    logger.info(f"Seeding default setting: {key}='{val}'")
+                    ws.append_row([key, val])
+        except Exception as e:
+            logger.error(f"Error seeding settings: {e}")
+
+    def _seed_fallback_quizzes(self, ws: gspread.Worksheet):
+        """Seed initial Khmer fallback quizzes if tab has no quizzes."""
+        try:
+            records = ws.get_all_records()
+            if not records:
+                logger.info("Seeding initial Khmer fallback quizzes...")
+                for quiz in DEFAULT_FALLBACK_QUIZZES:
+                    ws.append_row(quiz)
+        except Exception as e:
+            logger.error(f"Error seeding fallback quizzes: {e}")
+
+    # ==========================================================
+    # SETTINGS HELPERS (HIGH-SPEED IN-MEMORY CACHED)
+    # ==========================================================
+
+    def _refresh_settings_cache(self) -> Dict[str, str]:
+        """Fetch all settings from Google Sheets once and populate memory cache."""
+        settings = dict(DEFAULT_SETTINGS)
+        if not self.is_connected or not self.spreadsheet:
+            self._settings_cache = settings
+            self._settings_cache_time = time.time()
+            return settings
+
+        try:
+            ws = self.spreadsheet.worksheet("Settings")
+            records = ws.get_all_records()
+            for r in records:
+                k = str(r.get("Key", "")).strip()
+                v = str(r.get("Value", "")).strip()
+                if k:
+                    settings[k] = v
+            self._settings_cache = settings
+            self._settings_cache_time = time.time()
+            logger.debug(f"Refreshed settings cache with {len(settings)} items.")
+        except Exception as e:
+            logger.warning(f"Error refreshing settings cache: {e}")
+            if not self._settings_cache:
+                self._settings_cache = settings
+        return self._settings_cache
+
+    def invalidate_settings_cache(self):
+        """Force the cache to expire so the next read fetches fresh data."""
+        self._settings_cache_time = 0.0
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        """Fetch a setting value by Key using instant in-memory cache (0ms latency)."""
+        now = time.time()
+        if not self._settings_cache or (now - self._settings_cache_time) > self._SETTINGS_TTL:
+            with _db_lock:
+                if not self._settings_cache or (time.time() - self._settings_cache_time) > self._SETTINGS_TTL:
+                    self._refresh_settings_cache()
+
+        val = self._settings_cache.get(key)
+        if val is not None and str(val).strip() != "":
+            return str(val).strip()
+        return os.getenv(key, default)
+
+    def set_setting(self, key: str, value: str) -> bool:
+        """Update or insert a setting value in Google Sheets and update memory cache instantly."""
+        val_str = str(value).strip()
+        # Immediately update in-memory cache so all consumers see the new value with 0ms delay
+        self._settings_cache[key] = val_str
+        self._settings_cache_time = time.time()
+
+        if not self.is_connected or not self.spreadsheet:
+            return False
+
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Settings")
+                cell = ws.find(key)
+                if cell:
+                    ws.update_cell(cell.row, 2, val_str)
+                else:
+                    ws.append_row([key, val_str])
+                return True
+            except Exception as e:
+                logger.error(f"Error setting '{key}' in Google Sheet: {e}")
+                return False
+
+    def get_all_settings(self, force_refresh: bool = False) -> Dict[str, str]:
+        """Fetch all settings as a key-value dictionary with high-speed caching."""
+        now = time.time()
+        if force_refresh or not self._settings_cache or (now - self._settings_cache_time) > self._SETTINGS_TTL:
+            with _db_lock:
+                self._refresh_settings_cache()
+        return dict(self._settings_cache)
+
+    # ==========================================================
+    # USER & SCORING HELPERS
+    # ==========================================================
+
+    def register_user(self, user_id: int, username: str, full_name: str) -> bool:
+        """Register a user in the Users tab if not already registered."""
+        if not self.is_connected or not self.spreadsheet:
+            return False
+
+        user_id_str = str(user_id)
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Users")
+                records = ws.get_all_records()
+                
+                # Check for existing user
+                for idx, r in enumerate(records, start=2):
+                    if str(r.get("User_ID", "")).strip() == user_id_str:
+                        # User already registered, optionally update username/full_name if changed
+                        if (r.get("Username") != username) or (r.get("Full_Name") != full_name):
+                            ws.update_cell(idx, 2, username or "")
+                            ws.update_cell(idx, 3, full_name or "")
+                        return True
+
+                # User is new, append row
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                ws.append_row([
+                    user_id_str,
+                    username or "",
+                    full_name or "",
+                    now_str,
+                    0,  # Total_Played
+                    0   # Score
+                ])
+                logger.info(f"Registered new user: {user_id_str} ({full_name})")
+                return True
+            except Exception as e:
+                logger.error(f"Error registering user {user_id}: {e}")
+                return False
+
+    def get_user(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch a specific user record by User_ID."""
+        if not self.is_connected or not self.spreadsheet:
+            return None
+
+        user_id_str = str(user_id)
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Users")
+                records = ws.get_all_records()
+                for r in records:
+                    if str(r.get("User_ID", "")).strip() == user_id_str:
+                        return {
+                            "User_ID": str(r.get("User_ID", "")),
+                            "Username": str(r.get("Username", "")),
+                            "Full_Name": str(r.get("Full_Name", "")),
+                            "Date_Joined": str(r.get("Date_Joined", "")),
+                            "Total_Played": int(r.get("Total_Played", 0) or 0),
+                            "Score": int(r.get("Score", 0) or 0)
+                        }
+                return None
+            except Exception as e:
+                logger.error(f"Error getting user {user_id}: {e}")
+                return None
+
+    def update_user_score(self, user_id: int, is_correct: bool) -> Tuple[int, int]:
+        """
+        Increment Total_Played (+1) and Score (+10 if is_correct else +0).
+        Returns tuple of (new_total_played, new_score).
+        """
+        if not self.is_connected or not self.spreadsheet:
+            return (0, 0)
+
+        user_id_str = str(user_id)
+        points_to_add = 10 if is_correct else 0
+
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Users")
+                records = ws.get_all_records()
+                
+                target_row = None
+                current_played = 0
+                current_score = 0
+
+                for idx, r in enumerate(records, start=2):
+                    if str(r.get("User_ID", "")).strip() == user_id_str:
+                        target_row = idx
+                        current_played = int(r.get("Total_Played", 0) or 0)
+                        current_score = int(r.get("Score", 0) or 0)
+                        break
+
+                new_played = current_played + 1
+                new_score = current_score + points_to_add
+
+                if target_row:
+                    # Update Total_Played (Col 5) and Score (Col 6)
+                    ws.update_cell(target_row, 5, new_played)
+                    ws.update_cell(target_row, 6, new_score)
+                else:
+                    # If user wasn't registered yet, register now
+                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    ws.append_row([user_id_str, "", "Anonymous", now_str, new_played, new_score])
+
+                return (new_played, new_score)
+            except Exception as e:
+                logger.error(f"Error updating score for user {user_id}: {e}")
+                return (0, 0)
+
+    def get_top_leaderboard(self, limit: int = 10) -> List[Dict[str, Any]]:
+        """Fetch the top users sorted descending by Score."""
+        if not self.is_connected or not self.spreadsheet:
+            return []
+
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Users")
+                records = ws.get_all_records()
+
+                users = []
+                for r in records:
+                    users.append({
+                        "User_ID": str(r.get("User_ID", "")),
+                        "Username": str(r.get("Username", "")),
+                        "Full_Name": str(r.get("Full_Name", "")),
+                        "Total_Played": int(r.get("Total_Played", 0) or 0),
+                        "Score": int(r.get("Score", 0) or 0)
+                    })
+
+                # Sort descending by Score, then Total_Played
+                users.sort(key=lambda x: (x["Score"], x["Total_Played"]), reverse=True)
+
+                # Add Rank
+                for rank, u in enumerate(users, start=1):
+                    u["Rank"] = rank
+
+                return users[:limit]
+            except Exception as e:
+                logger.error(f"Error getting leaderboard: {e}")
+                return []
+
+    def get_user_rank_and_stats(self, user_id: int) -> Tuple[Optional[int], int, int]:
+        """
+        Get specific user's (Rank, Total_Played, Score).
+        Returns (rank, total_played, score).
+        """
+        user_id_str = str(user_id)
+        leaderboard = self.get_top_leaderboard(limit=10000)
+        for u in leaderboard:
+            if u["User_ID"] == user_id_str:
+                return (u["Rank"], u["Total_Played"], u["Score"])
+        return (None, 0, 0)
+
+    def get_all_users(self) -> List[Dict[str, Any]]:
+        """Fetch all user records for broadcasting."""
+        if not self.is_connected or not self.spreadsheet:
+            return []
+
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Users")
+                records = ws.get_all_records()
+                results = []
+                for r in records:
+                    uid = str(r.get("User_ID", "")).strip()
+                    if uid:
+                        results.append({
+                            "User_ID": uid,
+                            "Username": str(r.get("Username", "")),
+                            "Full_Name": str(r.get("Full_Name", "")),
+                            "Total_Played": int(r.get("Total_Played", 0) or 0),
+                            "Score": int(r.get("Score", 0) or 0)
+                        })
+                return results
+            except Exception as e:
+                logger.error(f"Error getting all users: {e}")
+                return []
+
+    # ==========================================================
+    # REQUESTS & FALLBACKS
+    # ==========================================================
+
+    def add_fallback_quiz(
+        self,
+        category: str,
+        question: str,
+        opt_a: str,
+        opt_b: str,
+        opt_c: str,
+        opt_d: str,
+        correct_index: int,
+        explanation: str
+    ) -> bool:
+        """Add a new quiz directly to the Fallback_Quizzes worksheet (prevents duplicates)."""
+        if not self.is_connected or not self.spreadsheet:
+            return False
+
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Fallback_Quizzes")
+                clean_q = question.strip()
+                # Check for existing questions to prevent duplicates in the sheet
+                existing_questions = ws.col_values(2)
+                if any(clean_q.lower() == str(eq).strip().lower() for eq in existing_questions):
+                    logger.debug(f"Quiz already exists in sheet: '{clean_q[:40]}...'")
+                    return False
+
+                ws.append_row([
+                    category.strip(),
+                    clean_q,
+                    opt_a.strip(),
+                    opt_b.strip(),
+                    opt_c.strip(),
+                    opt_d.strip(),
+                    int(correct_index),
+                    explanation.strip()
+                ])
+                logger.info(f"Successfully saved quiz to Google Sheet: '{clean_q[:40]}...'")
+                return True
+            except Exception as e:
+                logger.error(f"Error adding quiz to sheet: {e}")
+                return False
+
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Fallback_Quizzes")
+                ws.append_row([
+                    category.strip(),
+                    question.strip(),
+                    opt_a.strip(),
+                    opt_b.strip(),
+                    opt_c.strip(),
+                    opt_d.strip(),
+                    int(correct_index),
+                    explanation.strip()
+                ])
+                logger.info(f"Successfully added fallback quiz: '{question[:40]}...'")
+                return True
+            except Exception as e:
+                logger.error(f"Error adding fallback quiz: {e}")
+                return False
+
+    def delete_fallback_quiz(self, question_text: str) -> bool:
+        """Delete a fallback quiz by matching question text."""
+        if not self.is_connected or not self.spreadsheet:
+            return False
+
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Fallback_Quizzes")
+                records = ws.get_all_records()
+                for idx, r in enumerate(records, start=2):
+                    if str(r.get("Question", "")).strip() == question_text.strip():
+                        ws.delete_rows(idx)
+                        logger.info(f"Deleted fallback quiz: '{question_text[:40]}...'")
+                        return True
+                return False
+            except Exception as e:
+                logger.error(f"Error deleting fallback quiz: {e}")
+                return False
+
+    def adjust_user_score(self, user_id: int, score_delta: int) -> Optional[int]:
+        """Adjust a user's score by a given delta (positive or negative)."""
+        if not self.is_connected or not self.spreadsheet:
+            return None
+
+        user_id_str = str(user_id)
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Users")
+                records = ws.get_all_records()
+                for idx, r in enumerate(records, start=2):
+                    if str(r.get("User_ID", "")).strip() == user_id_str:
+                        current_score = int(r.get("Score", 0) or 0)
+                        new_score = max(0, current_score + score_delta)
+                        ws.update_cell(idx, 6, new_score)
+                        return new_score
+                return None
+            except Exception as e:
+                logger.error(f"Error adjusting score for {user_id}: {e}")
+                return None
+
+    def get_user_profile(self, user_id: int) -> Dict[str, Any]:
+        """
+        Calculate and return user profile details including rank,
+        estimated accuracy percentage, and earned cultural badges.
+        """
+        rank, played, score = self.get_user_rank_and_stats(user_id)
+        user_record = self.get_user(user_id)
+
+        # Estimate correct answers (each correct is 10 points)
+        correct_count = score // 10
+        accuracy = round((correct_count / played * 100), 1) if played > 0 else 0.0
+
+        # Cultural Badges based on score
+        if score >= 300:
+            badge = "👑 បណ្ឌិតប្រាជ្ញា (Sage Master)"
+        elif score >= 150:
+            badge = "🥇 ជើងឯកចំណេះដឹង (Knowledge Champion)"
+        elif score >= 50:
+            badge = "🥈 អ្នកស្វែងយល់ (Avid Scholar)"
+        elif score >= 10:
+            badge = "🥉 អ្នកចាប់ផ្តើម (Promising Novice)"
+        else:
+            badge = "🌱 សមាជិកថ្មី (New Explorer)"
+
+        return {
+            "user_id": str(user_id),
+            "full_name": user_record.get("Full_Name", "Anonymous") if user_record else "Anonymous",
+            "username": user_record.get("Username", "") if user_record else "",
+            "date_joined": user_record.get("Date_Joined", "ថ្មីៗនេះ") if user_record else "ថ្មីៗនេះ",
+            "rank": rank,
+            "total_played": played,
+            "score": score,
+            "correct_count": correct_count,
+            "accuracy": accuracy,
+            "badge": badge
+        }
+
+    def log_topic_request(self, user_id: int, username: str, topic: str) -> bool:
+        """Log a new topic request from a user in the Requests tab."""
+        if not self.is_connected or not self.spreadsheet:
+            return False
+
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Requests")
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                ws.append_row([str(user_id), username or "", topic.strip(), now_str])
+                logger.info(f"Logged topic request from {user_id}: '{topic}'")
+                return True
+            except Exception as e:
+                logger.error(f"Error logging topic request: {e}")
+                return False
+
+    def get_all_requests(self) -> List[Dict[str, Any]]:
+        """Fetch all topic requests submitted by users."""
+        if not self.is_connected or not self.spreadsheet:
+            return []
+
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Requests")
+                return ws.get_all_records()
+            except Exception as e:
+                logger.error(f"Error getting requests: {e}")
+                return []
+
+    def delete_topic_request(self, user_id: str, topic_text: str) -> bool:
+        """Delete a specific topic request matching user_id and topic_text."""
+        if not self.is_connected or not self.spreadsheet:
+            return False
+
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Requests")
+                records = ws.get_all_records()
+                for idx, r in enumerate(records, start=2):
+                    if str(r.get("User_ID", "")).strip() == str(user_id).strip() and str(r.get("Topic_Requested", "")).strip() == str(topic_text).strip():
+                        ws.delete_rows(idx)
+                        logger.info(f"Deleted topic request from {user_id}: '{topic_text[:30]}'")
+                        return True
+                return False
+            except Exception as e:
+                logger.error(f"Error deleting topic request: {e}")
+                return False
+
+    def clear_all_topic_requests(self) -> bool:
+        """Clear all topic requests while retaining headers."""
+        if not self.is_connected or not self.spreadsheet:
+            return False
+
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Requests")
+                headers = SHEET_TABS["Requests"]
+                ws.clear()
+                ws.append_row(headers)
+                logger.info("Cleared all topic requests from Requests tab.")
+                return True
+            except Exception as e:
+                logger.error(f"Error clearing topic requests: {e}")
+                return False
+
+    def delete_user(self, user_id: int) -> bool:
+        """Permanently delete a user from the Users tab."""
+        if not self.is_connected or not self.spreadsheet:
+            return False
+
+        user_id_str = str(user_id).strip()
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Users")
+                records = ws.get_all_records()
+                for idx, r in enumerate(records, start=2):
+                    if str(r.get("User_ID", "")).strip() == user_id_str:
+                        ws.delete_rows(idx)
+                        logger.info(f"Deleted user {user_id} from Users tab.")
+                        return True
+                return False
+            except Exception as e:
+                logger.error(f"Error deleting user {user_id}: {e}")
+                return False
+
+    def reset_user_score(self, user_id: int) -> bool:
+        """Reset a user's Total_Played and Score back to 0."""
+        if not self.is_connected or not self.spreadsheet:
+            return False
+
+        user_id_str = str(user_id).strip()
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Users")
+                records = ws.get_all_records()
+                for idx, r in enumerate(records, start=2):
+                    if str(r.get("User_ID", "")).strip() == user_id_str:
+                        ws.update_cell(idx, 5, 0)
+                        ws.update_cell(idx, 6, 0)
+                        logger.info(f"Reset scores for user {user_id} to 0.")
+                        return True
+                return False
+            except Exception as e:
+                logger.error(f"Error resetting score for user {user_id}: {e}")
+                return False
+
+    def reset_all_leaderboard_scores(self) -> bool:
+        """Reset Total_Played and Score to 0 for all users in Users tab."""
+        if not self.is_connected or not self.spreadsheet:
+            return False
+
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Users")
+                records = ws.get_all_records()
+                if not records:
+                    return True
+                num_rows = len(records)
+                zero_data = [[0, 0] for _ in range(num_rows)]
+                ws.update(f"E2:F{num_rows + 1}", zero_data)
+                logger.info(f"Reset leaderboard scores for all {num_rows} users.")
+                return True
+            except Exception as e:
+                logger.error(f"Error resetting all leaderboard scores: {e}")
+                return False
+
+    @staticmethod
+    def _filter_quizzes_by_category(quizzes: List[Dict[str, Any]], category: Optional[str]) -> List[Dict[str, Any]]:
+        """Filter fallback quizzes by category while supporting legacy aliases and mixed categories."""
+        if not category or category in ("🎲 ចម្រុះ", "🎲 សំណួរចម្រុះ"):
+            return quizzes
+
+        alias_groups = {
+            "⚖️ ច្បាប់ និងរដ្ឋបាល": {"⚖️ ច្បាប់ និងរដ្ឋបាល", "⚖️ ច្បាប់"},
+            "⚖️ ច្បាប់": {"⚖️ ច្បាប់ និងរដ្ឋបាល", "⚖️ ច្បាប់"},
+            "🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)": {
+                "🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)",
+                "🎓 ត្រៀមប្រឡងមន្ត្រីក្រមការ",
+            },
+        }
+        accepted = alias_groups.get(category, {category})
+        matching = [q for q in quizzes if q.get("Category", "").strip() in accepted]
+        return matching if matching else quizzes
+
+    def get_fallback_quizzes(self, category: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Fetch fallback quizzes, optionally filtering by category."""
+        if not self.is_connected or not self.spreadsheet:
+            # Return built-in default fallback quizzes if sheet is not connected
+            quizzes = [
+                {
+                    "Category": item[0],
+                    "Question": item[1],
+                    "Option_A": item[2],
+                    "Option_B": item[3],
+                    "Option_C": item[4],
+                    "Option_D": item[5],
+                    "Correct_Index": int(item[6]),
+                    "Explanation": item[7]
+                }
+                for item in DEFAULT_FALLBACK_QUIZZES
+            ]
+            return self._filter_quizzes_by_category(quizzes, category)
+
+        with _db_lock:
+            try:
+                ws = self.spreadsheet.worksheet("Fallback_Quizzes")
+                records = ws.get_all_records()
+                formatted = [
+                    {
+                        "Category": str(r.get("Category", "")),
+                        "Question": str(r.get("Question", "")),
+                        "Option_A": str(r.get("Option_A", "")),
+                        "Option_B": str(r.get("Option_B", "")),
+                        "Option_C": str(r.get("Option_C", "")),
+                        "Option_D": str(r.get("Option_D", "")),
+                        "Correct_Index": int(r.get("Correct_Index", 0)),
+                        "Explanation": str(r.get("Explanation", ""))
+                    }
+                    for r in records
+                ]
+                return self._filter_quizzes_by_category(formatted, category) if formatted else []
+            except Exception as e:
+                logger.error(f"Error getting fallback quizzes: {e}")
+                return []
+
+    # ==========================================================
+    # STATS HELPERS
+    # ==========================================================
+
+    def get_stats(self) -> Dict[str, Any]:
+        """Fetch dashboard statistics."""
+        stats = {
+            "total_users": 0,
+            "total_questions_answered": 0,
+            "total_requests": 0,
+            "is_connected": self.is_connected,
+            "connection_error": self.connection_error
+        }
+
+        if not self.is_connected or not self.spreadsheet:
+            return stats
+
+        with _db_lock:
+            try:
+                users_ws = self.spreadsheet.worksheet("Users")
+                user_records = users_ws.get_all_records()
+                stats["total_users"] = len(user_records)
+                stats["total_questions_answered"] = sum(
+                    int(r.get("Total_Played", 0) or 0) for r in user_records
+                )
+
+                req_ws = self.spreadsheet.worksheet("Requests")
+                stats["total_requests"] = len(req_ws.get_all_records())
+            except Exception as e:
+                logger.error(f"Error calculating stats: {e}")
+
+        return stats
+
+
+# Global database instance
+db = DatabaseService()
+

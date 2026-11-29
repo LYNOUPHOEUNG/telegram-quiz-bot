@@ -1,0 +1,18 @@
+version: '3.8'
+
+services:
+  quiz-bot:
+    build: .
+    container_name: telegram_quiz_bot
+    restart: unless-stopped
+    ports:
+      - "8501:8501"
+    environment:
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-your_password}
+      - GOOGLE_SHEET_NAME=${GOOGLE_SHEET_NAME:-Telegram_Quiz_DB}
+      - GOOGLE_APPLICATION_CREDENTIALS=credentials.json
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      - ./credentials.json:/app/credentials.json:ro
+

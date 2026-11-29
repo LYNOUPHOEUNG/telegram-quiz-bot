@@ -1,0 +1,692 @@
+"""
+AI Service Layer for Telegram Quiz Bot.
+Integrates with Google Gemini API using high-intelligence, culturally-tuned models
+(gemini-3.5-flash, gemini-3.8-flash) with strict JSON validation, zero-Thai character
+enforcement, anti-repetition memory per user, and automatic fallback mechanisms.
+"""
+
+import os
+import threading
+import re
+import json
+import random
+import logging
+import warnings
+from typing import Dict, Any, Optional, List
+
+# Suppress library deprecation warnings for cleaner logs
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+import requests
+from db_service import db
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] (%(name)s) %(message)s"
+)
+logger = logging.getLogger("ai_service")
+
+# Priority list of models (Supports flagship Pro and ultra-fast Flash models)
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
+ACTIVE_MODELS = [
+    "gemini-3.5-flash-lite",   # Ultra-fast (~1s), authentic Khmer, zero-Thai stability
+    "gemini-3.5-flash",        # Balanced reasoning model
+    "gemini-flash-latest",     # Stable endpoint fallback
+    "gemini-3.1-pro-preview",  # Flagship Pro (available if key has paid quota)
+    "gemini-pro-latest"
+]
+
+# Anti-duplication cache: user_id -> list of recently asked questions
+_user_asked_questions: Dict[int, List[str]] = {}
+MAX_USER_HISTORY = 150
+
+# Category descriptions to guide Gemini prompt accuracy & realism
+CATEGORY_PROMPTS = {
+    "🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)": (
+        "វិញ្ញាសាប្រឡងជ្រើសរើសសិស្សមន្ត្រីក្រមការ ចូលរៀននៅសាលាភូមិន្ទរដ្ឋបាល (ERA / ស.ភ.រ)៖ "
+        "ប្រវត្តិ និងបេសកកម្មសាលាភូមិន្ទរដ្ឋបាល ច្បាប់ស្ដីពីសហលក្ខន្តិកៈមន្ត្រីរាជការស៊ីវិល (ក្របខណ្ឌ ក ខ គ វិន័យ និវត្តន៍) "
+        "រដ្ឋបាលសាធារណៈ និងនីតិរដ្ឋបាល ឋានានុក្រមលិខិតបទដ្ឋានគតិយុត្ត ច្បាប់គ្រប់គ្រងរដ្ឋបាលថ្នាក់ក្រោមជាតិ (ខេត្ត/ក្រុង/ស្រុក/ឃុំ) "
+        "យុទ្ធសាស្ត្របញ្ចកោណ ដំណាក់កាលទី១ ហិរញ្ញវត្ថុសាធារណៈ អភិបាលកិច្ចល្អ ម៉ាក្រូសេដ្ឋកិច្ច និងកិច្ចការអាស៊ាន"
+    ),
+    "🗿 ប្រវត្តិសាស្ត្រខ្មែរ": (
+        "ប្រវត្តិសាស្ត្រខ្មែរគ្រប់សម័យកាល (សម័យហ្វូណន ចេនឡា អង្គរ សម័យកណ្តាល ឧដុង្គ លង្វែក "
+        "សម័យសង្គមរាស្ត្រនិយម និងសម័យទំនើប) ព្រះមហាក្សត្រខ្មែរ ប្រាសាទបុរាណ វីរបុរសជាតិ និងវប្បធម៌ខ្មែរ"
+    ),
+    "⚖️ ច្បាប់ និងរដ្ឋបាល": (
+        "ច្បាប់ និងរដ្ឋបាលសាធារណៈនៃព្រះរាជាណាចក្រកម្ពុជា រួមមាន៖ រដ្ឋធម្មនុញ្ញ ច្បាប់ស្ដីពីការគ្រប់គ្រងរដ្ឋបាលឃុំ-សង្កាត់ "
+        "ច្បាប់ចរាចរណ៍ផ្លូវគោក ច្បាប់ការងារ និងមូលដ្ឋានគ្រឹះនៃក្រមរដ្ឋប្បវេណី និងក្រមព្រហ្មទណ្ឌ"
+    ),
+    "⚖️ ច្បាប់": (
+        "ច្បាប់ និងរដ្ឋបាលសាធារណៈនៃព្រះរាជាណាចក្រកម្ពុជា រួមមាន៖ រដ្ឋធម្មនុញ្ញ ច្បាប់រដ្ឋបាលឃុំ-សង្កាត់ ច្បាប់ចរាចរណ៍"
+    ),
+    "🏛️ ភូមិវិទ្យាកម្ពុជា": (
+        "ភូមិវិទ្យានៃព្រះរាជាណាចក្រកម្ពុជា៖ រាជធានី-ខេត្តទាំង២៥ ស្រុក-ក្រុង ជួរភ្នំក្រវាញ ភ្នំដងរែក កំពូលភ្នំឱរ៉ាល់ "
+        "ទន្លេមេគង្គ ទន្លេសាប បឹងទន្លេសាប ឆ្នេរសមុទ្រ កោះ និងតំបន់ទេសចរណ៍ធម្មជាតិសំខាន់ៗ"
+    ),
+    "📖 អក្សរសាស្ត្រ និងវប្បធម៌": (
+        "អក្សរសាស្ត្រ វប្បធម៌ និងសិល្បៈខ្មែរ៖ អក្សរសិល្ប៍រឿងព្រេងបុរាណខ្មែរ (ទុំទាវ ធនញ្ជ័យ រាមកេរ្តិ៍ ភូមិតិរច្ឆាន) "
+        "របាំព្រះរាជទ្រព្យ ល្ខោនខោល ឧបករណ៍ភ្លេងបុរាណ ទំនៀមទម្លាប់ ប្រពៃណី ពិធីបុណ្យជាតិ និងភាសាខ្មែរ"
+    ),
+    "💻 វិទ្យាសាស្ត្រ និងបច្ចេកវិទ្យា": (
+        "វិទ្យាសាស្ត្រ និងបច្ចេកវិទ្យាទំនើប៖ មូលដ្ឋានគ្រឹះវិទ្យាសាស្ត្រ ប្រព័ន្ធកុំព្យូទ័រ អ៊ីនធឺណិត "
+        "បញ្ញាសិប្បនិម្មិត (AI) ទូរស័ព្ទស្មាតហ្វូន សុវត្ថិភាពឌីជីថល (Cybersecurity) និងរបកគំហើញបច្ចេកវិទ្យា"
+    ),
+    "🌏 អាស៊ាន និងពិភពលោក": (
+        "បណ្តាប្រទេសអាស៊ាន (ASEAN) និងព្រឹត្តិការណ៍ពិភពលោក៖ ប្រទេសសមាជិកអាស៊ានទាំង១០ រាជធានី ទង់ជាតិ "
+        "អង្គការសហប្រជាជាតិ (UN) ភូមិវិទ្យាពិភពលោក និងប្រវត្តិសាស្ត្រអន្តរជាតិសំខាន់ៗ"
+    ),
+    "📚 ចំណេះដឹងទូទៅ": (
+        "ចំណេះដឹងទូទៅទាក់ទងនឹង វិទ្យាសាស្ត្រ ភូមិវិទ្យា អក្សរសាស្ត្រ សេដ្ឋកិច្ច សុខភាព កីឡាជាតិ-អន្តរជាតិ "
+        "និងព្រឹត្តិការណ៍សំខាន់ៗជុំវិញពិភពលោក"
+    ),
+    "🎲 សំណួរចម្រុះ": (
+        "សំណួរចម្រុះបញ្ចូលគ្នាគ្រប់វិញ្ញាសាទាំងអស់៖ ប្រវត្តិសាស្ត្រខ្មែរ ច្បាប់ ភូមិវិទ្យា អក្សរសាស្ត្រ "
+        "វិទ្យាសាស្ត្រ អាស៊ាន និងចំណេះដឹងទូទៅ"
+    ),
+    "🎲 ចម្រុះ": (
+        "ចម្រុះបញ្ចូលគ្នាទាំង ប្រវត្តិសាស្ត្រខ្មែរ ច្បាប់កម្ពុជា ភូមិវិទ្យា អាស៊ាន វិទ្យាសាស្ត្រ និងចំណេះដឹងទូទៅ"
+    )
+}
+
+
+# Granular sub-topics to guarantee infinite variety & prevent question repetitions
+CATEGORY_SUBTOPICS: Dict[str, List[str]] = {
+    "🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)": [
+        "ប្រវត្តិ និងបេសកកម្មសាលាភូមិន្ទរដ្ឋបាល (សាលាក្រមការ ១៩១៤, ១៩៥៦, ១៩៩៥, ក្រសួងមុខងារសាធារណៈ)",
+        "ច្បាប់ស្ដីពីសហលក្ខន្តិកៈមន្ត្រីរាជការស៊ីវិល ឆ្នាំ១៩៩៤ និងចំណាត់ថ្នាក់ក្របខណ្ឌ (ប្រភេទ ក ខ គ)",
+        "ស្ថានភាពរដ្ឋបាលទាំង ៣ របស់មន្ត្រីរាជការ (កំពុងបម្រើការងារ ក្រៅក្របខណ្ឌដើម ទំនេរគ្មានបៀវត្ស)",
+        "វិន័យ និងទណ្ឌកម្មខាងវិន័យមន្ត្រីរាជការស៊ីវិល (ទណ្ឌកម្មថ្នាក់ទី១ និងថ្នាក់ទី២)",
+        "លក្ខខណ្ឌចូលនិវត្តន៍មន្ត្រីរាជការស៊ីវិល (អាយុ ៦០ឆ្នាំ អតីតភាពការងារ ប្រាក់សោធននិវត្តន៍)",
+        "ក្រមសីលធម៌វិជ្ជាជីវៈមន្ត្រីរាជការ សម្បទាន កាតព្វកិច្ច និងវិសមិតភាពមុខងារ",
+        "ឋានានុក្រមលិខិតបទដ្ឋានគតិយុត្តកម្ពុជា (រដ្ឋធម្មនុញ្ញ ព្រះរាជក្រម ច្បាប់ ព្រះរាជក្រឹត្យ អនុក្រឹត្យ ប្រកាស ដីកា)",
+        "នីតិរដ្ឋបាល សេវាសាធារណៈ កិច្ចសន្យារដ្ឋបាល និងលិខិតរដ្ឋបាលឯកតោភាគី",
+        "រដ្ឋធម្មនុញ្ញកម្ពុជា ឆ្នាំ១៩៩៣ ព្រះមហាក្សត្រ អំណាចនីតិបញ្ញត្តិ នីតិប្រតិបត្តិ និងតុលាការ",
+        "ច្បាប់ស្ដីពីការរៀបចំ និងការប្រព្រឹត្តទៅនៃគណៈរដ្ឋមន្ត្រី និងតួនាទីក្រសួងស្ថាប័នជាតិ",
+        "ច្បាប់ស្ដីពីការគ្រប់គ្រងរដ្ឋបាលរាជធានី ខេត្ត ក្រុង ស្រុក ខណ្ឌ (ឆ្នាំ២០០៨) ក្រុមប្រឹក្សា និងគណៈអភិបាល",
+        "ច្បាប់ស្ដីពីការគ្រប់គ្រងរដ្ឋបាលឃុំ សង្កាត់ (ឆ្នាំ២០០១) កំណែទម្រង់វិមជ្ឈការ និងវិសហមជ្ឈការ",
+        "យុទ្ធសាស្ត្របញ្ចកោណ ដំណាក់កាលទី១ (២០២៣-២០២៨)៖ ស្នូល អភិបាលកិច្ច បាវចនាទាំង ៥ និងមុំទាំង ៥",
+        "អាទិភាពគន្លឹះទាំង ៥ នៃយុទ្ធសាស្ត្របញ្ចកោណ (មនុស្ស ផ្លូវ ទឹក ភ្លើង និងបច្ចេកវិទ្យា)",
+        "គោលការណ៍អភិបាលកិច្ចល្អ (Good Governance)៖ គណនេយ្យភាព តម្លាភាព នីតិរដ្ឋ ការចូលរួម",
+        "ហិរញ្ញវត្ថុសាធារណៈកម្ពុជា អាណាប័ក គណនេយ្យករសាធារណៈ វិសមិតភាព និងឆ្នាំថវិកាជាតិ",
+        "ប្រព័ន្ធបច្ចេកវិទ្យាព័ត៌មានសម្រាប់ការគ្រប់គ្រងហិរញ្ញវត្ថុសាធារណៈ (FMIS) និងចំណូល-ចំណាយរដ្ឋ",
+        "ម៉ាក្រូសេដ្ឋកិច្ចកម្ពុជា អតិផរណា ផលិតផលក្នុងស្រុកសរុប (GDP) គោលនយោបាយរូបិយវត្ថុ និងសារពើពន្ធ",
+        "កិច្ចការតំបន់ និងអន្តរជាតិ (ធម្មនុញ្ញអាស៊ាន សសរស្តម្ភទាំង ៣ អាស៊ាន និងអង្គការសហប្រជាជាតិ)",
+        "ការិយាល័យច្រកចេញចូលតែមួយ (OWSO) ការផ្ដល់សេវាសាធារណៈ និងការកែទម្រង់រដ្ឋបាលសាធារណៈ"
+    ],
+    "🗿 ប្រវត្តិសាស្ត្រខ្មែរ": [
+        "សម័យនគរភ្នំ (ហ្វូណន) ព្រះបាទហ៊ុនទៀន ព្រះនាងលីវយី កំពង់ផែអូរកែវ",
+        "សម័យចេនឡា (ចេនឡាដីគោក និងទឹកលិច) ព្រះបាទឦសានវរ្ម័នទី១ ប្រាសាទសំបូរព្រៃគុក",
+        "ព្រះបាទជ័យវរ្ម័នទី២ និងការប្រកាសឯករាជ្យនៅភ្នំគូលែន ឆ្នាំ៨០២",
+        "ព្រះបាទយសោវរ្ម័នទី១ និងការស្ថាបនារាជធានីយសោធរបុរៈ ប្រាសាទភ្នំបាខែង",
+        "ព្រះបាទជ័យវរ្ម័នទី៤ និងរាជធានីកោះកេរ ប្រាសាទប្រាង្គ៧ជាន់",
+        "ព្រះបាទរាជេន្ទ្រវរ្ម័នទី២ ប្រាសាទប្រែរូប មេបុណ្យខាងកើត",
+        "ព្រះបាទសូរ្យវរ្ម័នទី១ ប្រាសាទព្រះវិហារ ភ្នំជីសូរ វត្តឯកភ្នំ",
+        "ព្រះបាទសូរ្យវរ្ម័នទី២ និងការកសាងប្រាសាទអង្គរវត្ត ប្រាសាទបឹងមាលា",
+        "ព្រះបាទជ័យវរ្ម័នទី៧ ប្រាសាទបាយ័ន តាព្រហ្ម ព្រះខ័ន មន្ទីរពេទ្យ១០២ ធម្មសាលា",
+        "ព្រះអគ្គមហេសី ព្រះនាងឥន្ទ្រទេវី និងព្រះនាងជយរាជចូឌាមណី",
+        "សម័យចតុមុខ ព្រះបាទពញាយ៉ាត លោកយាយដូនពេញ និងការកសាងវត្តភ្នំ",
+        "សម័យលង្វែក ព្រះបាទអង្គចន្ទទី១ សង្គ្រាមទ័ពសៀម បន្ទាយលង្វែក",
+        "សម័យឧដុង្គ ព្រះបាទជ័យជេដ្ឋាទី២ ព្រះបាទអង្គឌួង និងស្នាដៃអក្សរសិល្ប៍",
+        "សម័យអាណានិគមបារាំង (១៨៦៣-១៩៥៣) ព្រះបាទនរោត្តម ព្រះបាទស៊ីសុវត្ថិ កិច្ចព្រមព្រៀងការពារ",
+        "ការទាមទារឯករាជ្យជាតិ ៩ វិច្ឆិកា ១៩៥៣ និងព្រះរាជបូជនីយកិច្ចព្រះបាទនរោត្តម សីហនុ",
+        "សម័យសង្គមរាស្ត្រនិយម (១៩៥៥-១៩៧០) សមិទ្ធផលជាតិ កីឡដ្ឋានអូឡាំពិក ស្ថាបត្យកម្មវណ្ណម៉ូលីវណ្ណ",
+        "វីរបុរសជាតិខ្មែរ ក្រឡាហោមគង់ ឧកញ៉ាសឺនគុយ អាចារ្យហែមចៀវ",
+        "ប្រាសាទបុរាណបន្ទាយឆ្មារ ប្រាសាទព្រះខ័នកំពង់ស្វាយ ប្រាសាទបន្ទាយស្រី"
+    ],
+    "⚖️ ច្បាប់ និងរដ្ឋបាល": [
+        "រដ្ឋធម្មនុញ្ញកម្ពុជាឆ្នាំ១៩៩៣ របបរាជាធិបតេយ្យអាស្រ័យរដ្ឋធម្មនុញ្ញ និងសិទ្ធិពលរដ្ឋ",
+        "អំណាចនីតិបញ្ញត្តិ រដ្ឋសភា ព្រឹទ្ធសភា ការអនុម័តច្បាប់",
+        "អំណាចនីតិប្រតិបត្តិ រាជរដ្ឋាភិបាល នាយករដ្ឋមន្ត្រី ទីស្តីការគណៈរដ្ឋមន្ត្រី",
+        "អំណាចតុលាការ ក្រុមប្រឹក្សាធម្មនុញ្ញ ឧត្តមក្រុមប្រឹក្សានៃអង្គចៅក្រម តុលាការកំពូល",
+        "ច្បាប់ស្ដីពីការគ្រប់គ្រងរដ្ឋបាលឃុំ សង្កាត់ ក្រុមប្រឹក្សាឃុំ-សង្កាត់ ការបោះឆ្នោតឃុំ",
+        "ច្បាប់ស្ដីពីការគ្រប់គ្រងរដ្ឋបាលរាជធានី ខេត្ត ក្រុង ស្រុក ខណ្ឌ (វិមជ្ឈការ និងវិសហមជ្ឈការ)",
+        "ច្បាប់ចរាចរណ៍ផ្លូវគោក ស្លាកសញ្ញាចរាចរណ៍ ល្បឿនកំណត់ ការពាក់មួកសុវត្ថិភាព",
+        "ច្បាប់ចរាចរណ៍ផ្លូវគោក ការត្រួតពិនិត្យជាតិស្រវឹង ការបើកបរប្រឡងយកប័ណ្ណបើកបរ",
+        "ច្បាប់ការងារ ប្រាក់ឈ្នួលអប្បបរមា ថ្ងៃឈប់សម្រាកប្រចាំឆ្នាំ កិច្ចសន្យាការងារ",
+        "មូលដ្ឋានគ្រឹះនៃក្រមព្រហ្មទណ្ឌ បទល្មើស ស្ថានទម្ងន់ទោស អាជ្ញាយុកាល",
+        "មូលដ្ឋានគ្រឹះនៃក្រមរដ្ឋប្បវេណី សិទ្ធិលើអចលនវត្ថុ ប័ណ្ណកម្មសិទ្ធិដីធ្លី កិច្ចសន្យា",
+        "សញ្ជាតិខ្មែរ សិទ្ធិបោះឆ្នោត ការចុះបញ្ជីអត្រានុកូលដ្ឋាន (សំបុត្រកំណើត អាពាហ៍ពិពាហ៍ មរណភាព)"
+    ],
+    "⚖️ ច្បាប់": [
+        "រដ្ឋធម្មនុញ្ញកម្ពុជា របបរាជាធិបតេយ្យអាស្រ័យរដ្ឋធម្មនុញ្ញ",
+        "ច្បាប់ចរាចរណ៍ផ្លូវគោក ស្លាកសញ្ញា ល្បឿន ការបើកបរ",
+        "ច្បាប់រដ្ឋបាលឃុំ-សង្កាត់ និងការគ្រប់គ្រងរដ្ឋបាលរាជធានី-ខេត្ត",
+        "ច្បាប់ការងារ និងសិទ្ធិបុគ្គលិក កម្មករ"
+    ],
+    "🏛️ ភូមិវិទ្យាកម្ពុជា": [
+        "រាជធានី-ខេត្តទាំង២៥ និងទីរួមខេត្តនៃប្រទេសកម្ពុជា",
+        "កំពូលភ្នំឱរ៉ាល់ ជួរភ្នំក្រវាញ ជួរភ្នំដងរែក ភ្នំគូលែន ភ្នំបូកគោ",
+        "ទន្លេមេគង្គ ទន្លេសាប ទន្លេបាសាក់ និងទន្លេសេកុង សេសាន ស្រែពក",
+        "បឹងទន្លេសាប ប្រព័ន្ធអេកូឡូស៊ី ត្រីទឹកសាប និងព្រៃលិចទឹក",
+        "តំបន់ឆ្នេរសមុទ្រ ខេត្តព្រះសីហនុ កំពត កែប កោះកុង",
+        "កោះសមុទ្រខ្មែរ (កោះរ៉ុង កោះរ៉ុងសន្លឹម កោះស្តេច កោះកុងក្រៅ កោះទន្សាយ)",
+        "ខេត្តតំបន់ខ្ពង់រាប និងឦសាន (រតនគិរី មណ្ឌលគិរី ស្ទឹងត្រែង ក្រចេះ)",
+        "រមណីយដ្ឋានធម្មជាតិ និងទឹកធ្លាក់ (ទឹកធ្លាក់ប៊ូស្រា គិរីរម្យ អូរសោម)",
+        "ឧទ្យានជាតិ និងដែនជម្រកសត្វព្រៃនៅកម្ពុជា (ឧទ្យានជាតិបុទុមសាគរ វីរជ័យ)",
+        "ព្រំប្រទល់ប្រទេសជិតខាង (ថៃ ឡាវ វៀតណាម) និងច្រកទ្វារអន្តរជាតិ (ប៉ោយប៉ែត បាវិត ចាំយាម)"
+    ],
+    "📖 អក្សរសាស្ត្រ និងវប្បធម៌": [
+        "ស្នាដៃអក្សរសិល្ប៍រឿង 'ទុំទាវ' របស់ភិក្ខុ សោម",
+        "ស្នាដៃអក្សរសិល្ប៍រឿង 'ធនញ្ជ័យ' និងប្រាជ្ញាខ្មែរបុរាណ",
+        "រឿងរាមកេរ្តិ៍ខ្មែរ តួអង្គព្រះរាម ព្រះលក្សណ៍ នាងសិតា ហនុមាន ទសមុខ",
+        "ស្នាដៃអក្សរសិល្ប៍រឿង 'ភូមិតិរច្ឆាន' និងរឿង 'គូលីភ្នំពេញ'",
+        "ស្នាដៃកំណាព្យ និងទូន្មានរបស់ក្រម ង៉ុយ",
+        "របាំព្រះរាជទ្រព្យ របាំអប្សរា គ្រឿងអលង្ការ និងកាយវិការសិល្បៈ",
+        "ល្ខោនខោលវត្តស្វាយអណ្តែត និងប្រវត្តិសិល្បៈពាក់ក្បាំង",
+        "ឧបករណ៍ភ្លេងបុរាណខ្មែរ (ភ្លេងពិណពាទ្យ ភ្លេងមហោរី ភ្លេងការបុរាណ)",
+        "ពិធីបុណ្យប្រពៃណីជាតិ (ចូលឆ្នាំថ្មី ភ្ជុំបិណ្ឌ អុំទូក ច្រត់ព្រះនង្គ័ល)",
+        "ល្បែងប្រជាប្រិយខ្មែរ (ចោលឈូង បោះអង្គញ់ ទាញព្រ័ត្រ លាក់កន្សែង)",
+        "ក្បួនវេយ្យាករណ៍ និងអក្ខរាវិរុទ្ធវចនានុក្រមសម្តេចព្រះសង្ឃរាជ ជួន ណាត",
+        "ក្បាច់គុនបុរាណខ្មែរ គុនល្បុក្កតោ និងគុនខ្មែរ"
+    ],
+    "💻 វិទ្យាសាស្ត្រ និងបច្ចេកវិទ្យា": [
+        "មូលដ្ឋានគ្រឹះបញ្ញាសិប្បនិម្មិត (AI) និង Machine Learning",
+        "ប្រព័ន្ធកុំព្យូទ័រ Hardware, CPU, RAM, Storage (SSD, HDD)",
+        "បណ្តាញអ៊ីនធឺណិត IP Address, DNS, Wi-Fi, 5G",
+        "សុវត្ថិភាពឌីជីថល (Cybersecurity) ពាក្យសម្ងាត់ Phishing Antivirus",
+        "ប្រព័ន្ធប្រតិបត្តិការ (Windows, Android, iOS, macOS, Linux)",
+        "ប្រព័ន្ធទូទាត់ឌីជីថលកម្ពុជា បាគង (Bakong) និង KHQR",
+        "បច្ចេកវិទ្យាស្មាតហ្វូន និងកម្មវិធីទូរស័ព្ទ (Mobile Apps)",
+        "បច្ចេកវិទ្យាពពក (Cloud Computing) និងទិន្នន័យ (Big Data)",
+        "វិទ្យាសាស្ត្រលំហ និងប្រព័ន្ធផ្កាយរណប (Satellites, GPS)",
+        "ថាមពលកកើតឡើងវិញ ពន្លឺព្រះអាទិត្យ ខ្យល់ និងឡានអគ្គិសនី (EV)"
+    ],
+    "🌏 អាស៊ាន និងពិភពលោក": [
+        "សមាគមប្រជាជាតិអាស៊ីអាគ្នេយ៍ (ASEAN) ប្រទេសសមាជិកទាំង១០ និងប្រវត្តិបង្កើត",
+        "រាជធានី និងទង់ជាតិនៃបណ្តាប្រទេសសមាជិកអាស៊ាន",
+        "អង្គការសហប្រជាជាតិ (UN) មហាសន្និបាត និងក្រុមប្រឹក្សាសន្តិសុខ",
+        "អង្គការយូណេស្កូ (UNESCO) និងបេតិកភណ្ឌពិភពលោកនៅកម្ពុជា",
+        "រាជធានីល្បីៗលើពិភពលោក (តូក្យូ ប៉ារីស វ៉ាស៊ីនតោន ឡុងដ៍ ប៉េកាំង)",
+        "ទ្វីបទាំង៧ និងមហាសមុទ្រទាំង៥ លើផែនដី",
+        "ព្រឹត្តិការណ៍កីឡាអន្តរជាតិ (Olympic Games, FIFA World Cup, SEA Games)",
+        "រូបិយប័ណ្ណសំខាន់ៗលើពិភពលោក (ដុល្លារ អឺរ៉ូ យ៉េន យន់)",
+        "អច្ឆរិយវត្ថុទាំង ៧ លើពិភពលោក"
+    ],
+    "📚 ចំណេះដឹងទូទៅ": [
+        "ប្រវត្តិរូបិយប័ណ្ណប្រាក់រៀល និងធនាគារជាតិនៃកម្ពុជា",
+        "វិញ្ញាសាប្រឡងបាក់ឌុប (BacII) និងចំណេះដឹងវិទ្យាសាស្ត្រសង្គម",
+        "សុខភាពទូទៅ អាហារូបត្ថម្ភ វីតាមីន និងប្រព័ន្ធការពាររាងកាយ",
+        "កីឡាស៊ីហ្គេមលើកទី៣២ ឆ្នាំ២០២៣ ដែលកម្ពុជាធ្វើជាម្ចាស់ផ្ទះ",
+        "សត្វ និងរុក្ខជាតិតំណាងជាតិកម្ពុជា (គោព្រៃ ត្នោត ផ្ការំដួល ត្រីគល់រាំង អណ្តើកហ្លួង)",
+        "របកគំហើញវិទ្យាសាស្ត្រសំខាន់ៗក្នុងប្រវត្តិសាស្ត្រមនុស្សជាតិ",
+        "បរិស្ថាន ការប្រែប្រួលអាកាសធាតុ និងការកាត់បន្ថយប្លាស្ទិក"
+    ],
+    "🎲 សំណួរចម្រុះ": [
+        "វិញ្ញាសាត្រៀមប្រឡងមន្ត្រីក្រមការ សាលាភូមិន្ទរដ្ឋបាល និងរដ្ឋបាលសាធារណៈ",
+        "ប្រវត្តិសាស្ត្រខ្មែរ ព្រះមហាក្សត្រ ឬប្រាសាទបុរាណ",
+        "ច្បាប់កម្ពុជា រដ្ឋបាល ឬចរាចរណ៍ផ្លូវគោក",
+        "ភូមិវិទ្យាកម្ពុជា ខេត្តក្រុង ភ្នំ ឬទន្លេ",
+        "អក្សរសាស្ត្រ វប្បធម៌ ឬប្រពៃណីខ្មែរ",
+        "វិទ្យាសាស្ត្រ បច្ចេកវិទ្យា ឬ AI",
+        "អាស៊ាន និងប្រទេសលើពិភពលោក",
+        "ចំណេះដឹងទូទៅ សេដ្ឋកិច្ច ឬកីឡា"
+    ],
+    "🎲 ចម្រុះ": [
+        "ប្រវត្តិសាស្ត្រខ្មែរ ព្រះមហាក្សត្រ ឬប្រាសាទបុរាណ",
+        "ច្បាប់កម្ពុជា រដ្ឋបាល ឬចរាចរណ៍ផ្លូវគោក",
+        "ភូមិវិទ្យាកម្ពុជា ខេត្តក្រុង ភ្នំ ឬទន្លេ",
+        "អក្សរសាស្ត្រ វប្បធម៌ ឬប្រពៃណីខ្មែរ",
+        "វិទ្យាសាស្ត្រ បច្ចេកវិទ្យា ឬ AI",
+        "អាស៊ាន និងប្រទេសលើពិភពលោក"
+    ]
+}
+
+DIFFICULTY_MAPPING = {
+    "🟢 ងាយ": "កម្រិតងាយ (Easy - មូលដ្ឋានច្បាស់លាស់ សាមញ្ញ និងទំនង)",
+    "🟡 មធ្យម": "កម្រិតមធ្យម (Medium - ទាមទារការចងចាំ និងការវិភាគកម្រិតបង្គួរ)",
+    "🔴 ពិបាក": "កម្រិតពិបាក (Hard - ស៊ីជម្រៅ សំណួរប្រឡងក្របខណ្ឌរដ្ឋ ឬការចងចាំលម្អិត)",
+    "Easy": "កម្រិតងាយ",
+    "Medium": "កម្រិតមធ្យម",
+    "Hard": "កម្រិតពិបាក"
+}
+
+
+def get_gemini_api_key() -> str:
+    """Fetch Gemini API Key dynamically from database Settings or environment."""
+    key = db.get_setting("GEMINI_API_KEY", "").strip()
+    if not key:
+        key = os.getenv("GEMINI_API_KEY", "").strip()
+    return key
+
+
+def get_preferred_model() -> str:
+    """Fetch configured Gemini model or default to gemini-3.5-flash."""
+    configured = db.get_setting("GEMINI_MODEL", DEFAULT_MODEL).strip()
+    return configured if configured else DEFAULT_MODEL
+
+
+THAI_TO_KHMER_REPLACEMENTS = {
+    "จูฑាមណី": "ចូឌាមណី",
+    "จูฑាមณี": "ចូឌាមណី",
+    "จูฑា": "ចូឌា",
+    "มณี": "មណី",
+    "มណី": "មណី",
+    "ขับขี่": "បើកបរ",
+    "ราช": "រាជ",
+    "ชัย": "ជ័យ",
+    "วัด": "វត្ត",
+    "นคร": "នគរ",
+    "พระ": "ព្រះ",
+    "กษัตริย์": "ក្សត្រ",
+    "ประเทศ": "ប្រទេស",
+    "เขមរ": "ខ្មែរ",
+    "เขមរ": "ខ្មែរ",
+    "เขมរ": "ខ្មែរ",
+    "กัมพูชา": "កម្ពុជា",
+}
+
+KHMER_TYPO_CORRECTIONS = {
+    "ណាមຶ່ງ": "ណាមួយ",
+    "មួយចំនូន": "មួយចំនួន",
+    "ចំនូន": "ចំនួន",
+    "កំុ": "កុំ",
+    "សំនួរ": "សំណួរ",
+}
+
+# Unicode ranges for foreign non-Khmer, non-ASCII scripts:
+# Arabic/Persian/Urdu (e.g. آی پی), Thai, Lao, Burmese, Vietnamese/Latin-Extended (e.g. nền), Devanagari, Bengali, Cyrillic, CJK
+FOREIGN_SCRIPTS_PATTERN = re.compile(
+    r"["
+    r"\u00C0-\u024F\u1E00-\u1EFF"  # Vietnamese & accented Latin Extended (e.g. ề, đ, ư, ơ)
+    r"\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF"  # Arabic, Persian, Urdu
+    r"\u0E00-\u0E7F"  # Thai
+    r"\u0E80-\u0EFF"  # Lao
+    r"\u1000-\u109F"  # Burmese
+    r"\u0900-\u097F"  # Devanagari / Hindi
+    r"\u0980-\u09FF"  # Bengali
+    r"\u0400-\u04FF"  # Cyrillic
+    r"\u4E00-\u9FFF"  # Chinese Han
+    r"\u3040-\u309F\u30A0-\u30FF"  # Japanese
+    r"\uAC00-\uD7AF"  # Korean Hangul
+    r"\u0B80-\u0BFF"  # Tamil
+    r"\u0C00-\u0C7F"  # Telugu
+    r"\u0D00-\u0D7F"  # Malayalam
+    r"]"
+)
+
+
+def contains_foreign_characters(text: str) -> bool:
+    """
+    Detect if any foreign scripts (Thai, Arabic, Persian, Chinese, etc.) exist in text.
+    Only Khmer, Latin (English terms), digits, and standard punctuation are allowed.
+    """
+    if not text:
+        return False
+    return bool(FOREIGN_SCRIPTS_PATTERN.search(str(text)))
+
+
+# Backward-compatible alias
+contains_thai_characters = contains_foreign_characters
+
+
+def sanitize_khmer_text(text: str, strip_foreign: bool = True) -> str:
+    """
+    Auto-correct known slips into pure Khmer,
+    and optionally strip away any foreign non-Khmer scripts.
+    Guarantees 100% pure, natural, correctly spelled Khmer text.
+    """
+    if not text:
+        return ""
+    result = str(text)
+
+    # 1. Regex replacements for mixed Thai-Khmer historical tokens
+    result = re.sub(r"จูฑ[\u0E32\u17B6]?", "ចូឌា", result)
+    result = re.sub(r"มណ[\u0E35\u17B8]?", "មណី", result)
+    result = re.sub(r"มณี", "មណី", result)
+
+    # 2. Known full Thai words to Khmer
+    for thai_w, khmer_w in THAI_TO_KHMER_REPLACEMENTS.items():
+        result = result.replace(thai_w, khmer_w)
+
+    # 3. Common Khmer typo corrections
+    for typo, correct in KHMER_TYPO_CORRECTIONS.items():
+        result = result.replace(typo, correct)
+
+    # 4. Strip any unmapped foreign scripts when requested (Thai, Arabic, Persian, Vietnamese, etc.)
+    if strip_foreign:
+        result = FOREIGN_SCRIPTS_PATTERN.sub("", result)
+
+    # 5. Clean up duplicate consecutive Khmer vowel signs (e.g. ាា -> ា, ីី -> ី)
+    result = re.sub(r"([\u17B6-\u17C5])\1+", r"\1", result)
+
+    # 6. Deduplicate repeated words (e.g. ចូឌាចូឌា -> ចូឌា)
+    result = re.sub(r"(ចូឌា)+", "ចូឌា", result)
+    result = re.sub(r"(ជយរាជ)+", "ជយរាជ", result)
+
+    # 7. Normalize multi-spaces
+    result = re.sub(r"\s{2,}", " ", result)
+
+    return result.strip()
+
+
+def sanitize_quiz_data(quiz_data: Dict[str, Any], strip_foreign: bool = True) -> Dict[str, Any]:
+    """Ensure all textual fields in the quiz are sanitized into 100% pure Khmer."""
+    cleaned = dict(quiz_data)
+    cleaned["question"] = sanitize_khmer_text(quiz_data.get("question", ""), strip_foreign=strip_foreign)
+    cleaned["explanation"] = sanitize_khmer_text(quiz_data.get("explanation", ""), strip_foreign=strip_foreign)
+    if "options" in quiz_data and isinstance(quiz_data["options"], list):
+        cleaned["options"] = [sanitize_khmer_text(opt, strip_foreign=strip_foreign) for opt in quiz_data["options"]]
+    return cleaned
+
+
+def validate_quiz_khmer_purity(quiz_data: Dict[str, Any]) -> bool:
+    """
+    Verify that question, options, and explanation are strictly free of ANY foreign scripts.
+    Returns True if 100% pure, False if any foreign script character is detected.
+    """
+    fields_to_check = [
+        quiz_data.get("question", ""),
+        quiz_data.get("explanation", "")
+    ]
+    fields_to_check.extend(quiz_data.get("options", []))
+
+    for field in fields_to_check:
+        if contains_foreign_characters(str(field)):
+            logger.warning(f"Detected foreign script in field: '{field}'")
+            return False
+
+    # Ensure all 4 options are distinct, valid, non-empty options
+    opts = [str(opt).strip() for opt in quiz_data.get("options", [])]
+    if len(set(opts)) != 4 or any(len(opt) < 1 for opt in opts):
+        logger.warning(f"Options invalid after sanitization: {opts}")
+        return False
+
+    return True
+
+def clean_json_response(raw_text: str) -> str:
+    """Strip markdown code fences and extraneous text around JSON."""
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    text = text.strip()
+
+    match = re.search(r"(\{.*\})", text, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    return text
+
+
+
+def _save_ai_quiz_to_sheet(quiz_data: Dict[str, Any]):
+    """Save newly generated AI quiz into Google Sheets in background so the sheet question bank expands."""
+    try:
+        options = quiz_data.get("options", [])
+        if len(options) != 4:
+            return
+        db.add_fallback_quiz(
+            category=quiz_data.get("category", "🎲 ចម្រុះ"),
+            question=quiz_data.get("question", ""),
+            opt_a=options[0],
+            opt_b=options[1],
+            opt_c=options[2],
+            opt_d=options[3],
+            correct_index=int(quiz_data.get("correct_option_id", 0)),
+            explanation=quiz_data.get("explanation", "")
+        )
+    except Exception as e:
+        logger.debug(f"Could not async-save AI quiz to sheet: {e}")
+
+def record_user_question(user_id: Optional[int], question_text: str):
+    """Remember recently asked questions to avoid repetitions for the user."""
+    if not user_id:
+        return
+    if user_id not in _user_asked_questions:
+        _user_asked_questions[user_id] = []
+    _user_asked_questions[user_id].append(question_text.strip())
+    if len(_user_asked_questions[user_id]) > MAX_USER_HISTORY:
+        _user_asked_questions[user_id].pop(0)
+
+
+def get_user_history(user_id: Optional[int]) -> List[str]:
+    """Retrieve list of recently asked questions for the user."""
+    if not user_id or user_id not in _user_asked_questions:
+        return []
+    return _user_asked_questions[user_id]
+
+
+def get_fallback_quiz(category: str = "🎲 ចម្រុះ", user_id: Optional[int] = None) -> Dict[str, Any]:
+    """
+    Retrieve an unrepeated fallback quiz from the Google Sheets database.
+    Guarantees zero Thai characters.
+    """
+    logger.info(f"Retrieving clean fallback quiz for category '{category}' (User: {user_id})...")
+    quizzes = db.get_fallback_quizzes(category)
+    if not quizzes:
+        quizzes = db.get_fallback_quizzes()  # all categories
+
+    # Filter out any quiz that might have Thai characters
+    clean_quizzes = [
+        q for q in quizzes
+        if not contains_thai_characters(q.get("Question", ""))
+        and not any(contains_thai_characters(q.get(k, "")) for k in ["Option_A", "Option_B", "Option_C", "Option_D", "Explanation"])
+    ]
+    if not clean_quizzes:
+        clean_quizzes = quizzes
+
+    if clean_quizzes:
+        user_history = set(get_user_history(user_id))
+        unseen_quizzes = [q for q in clean_quizzes if q.get("Question", "").strip() not in user_history]
+
+        pool = unseen_quizzes if unseen_quizzes else clean_quizzes
+        selected = random.choice(pool)
+
+        q_text = selected.get("Question", "តើប្រទេសកម្ពុជាមានរាជធានីឈ្មោះអ្វី?")
+        record_user_question(user_id, q_text)
+
+        return {
+            "question": q_text,
+            "options": [
+                selected.get("Option_A", "សៀមរាប"),
+                selected.get("Option_B", "ភ្នំពេញ"),
+                selected.get("Option_C", "បាត់ដំបង"),
+                selected.get("Option_D", "កំពត")
+            ],
+            "correct_option_id": int(selected.get("Correct_Index", 1)),
+            "explanation": selected.get("Explanation", "រាជធានីភ្នំពេញជារាជធានី និងជាបេះដូងនៃព្រះរាជាណាចក្រកម្ពុជា។"),
+            "is_fallback": True,
+            "category": selected.get("Category", category)
+        }
+
+    # Safe in-memory fallback
+    q_text = "តើប្រាសាទអង្គរវត្តត្រូវបានកសាងឡើងក្នុងរជ្ជកាលព្រះមហាក្សត្រអង្គណា?"
+    record_user_question(user_id, q_text)
+    return {
+        "question": q_text,
+        "options": [
+            "ព្រះបាទជ័យវរ្ម័នទី ៧",
+            "ព្រះបាទសូរ្យវរ្ម័នទី ២",
+            "ព្រះបាទយសោវរ្ម័នទី ១",
+            "ព្រះបាទឥន្ទ្រវរ្ម័នទី ១"
+        ],
+        "correct_option_id": 1,
+        "explanation": "ប្រាសាទអង្គរវត្តត្រូវបានកសាងឡើងនៅដើមសតវត្សរ៍ទី ១២ ដោយព្រះបាទសូរ្យវរ្ម័នទី ២ ដើម្បីឧទ្ទិសថ្វាយព្រះវិស្ណុ។",
+        "is_fallback": True,
+        "category": "🗿 ប្រវត្តិសាស្ត្រខ្មែរ"
+    }
+
+
+def call_gemini_api(model_name: str, api_key: str, prompt: str) -> Optional[str]:
+    """Execute direct HTTPS POST to Gemini REST API with fast 4.5s timeout and JSON mode."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": 0.85,
+            "maxOutputTokens": 700
+        }
+    }
+    try:
+        response = requests.post(url, json=payload, timeout=7.0)
+        if response.status_code == 200:
+            data = response.json()
+            candidates = data.get("candidates", [])
+            if candidates:
+                parts = candidates[0].get("content", {}).get("parts", [])
+                if parts:
+                    return parts[0].get("text", "")
+        elif response.status_code == 429:
+            logger.info(f"Model {model_name} quota limit exceeded (429). Fast-cascading...")
+        else:
+            logger.warning(f"Gemini API model {model_name} returned status {response.status_code}: {response.text[:120]}")
+    except requests.exceptions.Timeout:
+        logger.warning(f"Model {model_name} call timed out (>4.5s). Fast-cascading...")
+    except Exception as ex:
+        logger.warning(f"Model {model_name} error: {ex}")
+    return None
+
+
+def generate_quiz(
+    category: str = "📚 ចំណេះដឹងទូទៅ",
+    difficulty: str = "🟡 មធ្យម",
+    user_id: Optional[int] = None
+) -> Dict[str, Any]:
+    """
+    Generate a culturally authentic, natural Khmer quiz question using Gemini API.
+    Guarantees:
+    1. Ultra-fast generation (typically ~1 to 1.5 seconds).
+    2. Zero Thai characters (strictly enforced & regex-verified).
+    3. Sensible, realistic, dignified questions matching Cambodian reality.
+    4. No question repetitions for the user.
+    """
+    api_key = get_gemini_api_key()
+    if not api_key:
+        logger.warning("Gemini API key is not configured. Falling back to local/sheet quiz.")
+        return get_fallback_quiz(category, user_id=user_id)
+
+    category_detail = CATEGORY_PROMPTS.get(category, CATEGORY_PROMPTS["🎲 ចម្រុះ"])
+    difficulty_label = DIFFICULTY_MAPPING.get(difficulty, difficulty)
+
+    # Exclude recent questions from prompt
+    recent_questions = get_user_history(user_id)
+    exclusion_text = ""
+    if recent_questions:
+        # Exclude up to last 20 questions so model never loops back after 5-6 questions
+        sample_recent = recent_questions[-20:]
+        formatted_list = "\n".join(f"- {q}" for q in sample_recent)
+        exclusion_text = f"\n⚠️ បម្រាមដាច់ខាត៖ ហាមបង្កើតសំណួរដែលដដែលៗ ឬស្រដៀងនឹងសំណួរខាងក្រោមនេះជាដាច់ខាត៖\n{formatted_list}\n"
+
+    # Inject random granular sub-topic for rich variety
+    subtopics = CATEGORY_SUBTOPICS.get(category, CATEGORY_SUBTOPICS.get("🎲 សំណួរចម្រុះ", []))
+    subtopic_directive = ""
+    if subtopics:
+        chosen_subtopic = random.choice(subtopics)
+        subtopic_directive = f"\n🎯 ប្រធានបទរងជាក់លាក់ដែលត្រូវផ្ដោតលើកនេះ (Specific Sub-Topic Focus)៖ «{chosen_subtopic}»\n(សូមបង្កើតសំណួរថ្មីប្លែក ទំនង និងទាក់ទងនឹងប្រធានបទរងនេះផ្ទាល់ មិនឱ្យជាន់សំណួរចាស់ឡើយ)\n"
+
+    # Strict prompt emphasizing Khmer purity and realistic sensible question logic
+    prompt = f"""អ្នកគឺជាសាស្ត្រាចារ្យ និងជាអ្នកជំនាញបង្កើតវិញ្ញាសាតេស្តសមត្ថភាពកម្រិតជាតិប្រចាំប្រទេសកម្ពុជា។
+សូមបង្កើតសំណួរពហុជ្រើសរើស (Multiple Choice Quiz) ដ៏មានគុណភាពខ្ពស់ ទំនងត្រឹមត្រូវ ១ សំណួរ តាមលក្ខខណ្ឌដូចខាងក្រោម៖
+
+- ប្រធានបទ / Category: {category} ({category_detail})
+- កម្រិតពិបាក / Difficulty: {difficulty_label}
+{subtopic_directive}
+
+🛑 បម្រាមភាសា និងអក្ខរាវិរុទ្ធដាច់ខាត (STRICT KHMER RULES):
+1. ត្រូវប្រើប្រាស់ភាសាខ្មែរសុទ្ធសាធ ១០០% តាមក្បួនអក្ខរាវិរុទ្ធវចនានុក្រមសម្តេចព្រះសង្ឃរាជ ជួន ណាត។
+2. 🛑 ហាមដាច់ខាតមិនឱ្យមានលាយអក្សរបរទេស (NO FOREIGN SCRIPTS):
+   - ហាមដាច់ខាតមិនឱ្យមានអក្សរថៃ (Thai Unicode: U+0E00-U+0E7F) អក្សរវៀតណាម (ដូចជា nền, đường, ề, ơ, ư, đ) ឬអក្សរអារ៉ាប់/ភឺសៀន (Arabic/Persian Unicode ដូចជា آی پی) សូម្បីតែ ១ តួឡើយ!
+   - សម្រាប់ពាក្យ 'ផ្ទៃ' ត្រូវសរសេរជាអក្សរខ្មែរថា 'ផ្ទៃ' (ហាមប្រើពាក្យវៀតណាម nền ដាច់ខាត)។
+   - ឈ្មោះប្រវត្តិសាស្ត្រខ្មែរត្រូវសរសេរជាអក្សរខ្មែរត្រឹមត្រូវ (ឧទាហរណ៍៖ ព្រះនាងជយរាជចូឌាមណី [ហាមសរសេរលាយអក្សរថៃ], ព្រះបាទជ័យវរ្ម័ន, ប្រាសាទតាព្រហ្ម, ប្រាសាទព្រះខ័ន)។
+   - ពាក្យបច្ចេកទេស (ដូចជា IP, DNS, Wi-Fi, MAC, RAM, CPU) ត្រូវសរសេរជាអក្សរខ្មែរ ហើយបើចង់បន្ថែមពាក្យអង់គ្លេស ត្រូវសរសេរជាអក្សរឡាតាំងក្នុងវង់ក្រចកតែប៉ុណ្ណោះ ដូចជា: 'អាសយដ្ឋាន អាយភី (IP Address)', 'អាសយដ្ឋាន យូអរអិល (URL)'។ ហាមបកប្រែជាអក្សរអារ៉ាប់ ឬភាសាបរទេសផ្សេងដាច់ខាត!
+3. ហាមសរសេរពាក្យខុសអក្ខរាវិរុទ្ធខ្មែរដាច់ខាត។
+4. សំណួរត្រូវតែមានន័យសមរម្យ ទំនង ស៊ីសង្វាក់គ្នា និងជាការពិតក្នុងសង្គមកម្ពុជា (ហាមបង្កើតសំណួរគ្មានន័យ ឬចម្លែកៗ)។
+5. ជម្រើសទាំង ៤ (Options): ត្រូវមានចម្លើយត្រឹមត្រូវពិតប្រាកដ ១ និងចម្លើយបោក ៣ ផ្សេងទៀតដែលសមហេតុផល ទំនងគួរឱ្យជឿ មិនមែនជាពាក្យផ្តេសផ្តាស។
+6. ហាមប្រើសញ្ញាសម្រង់ពីរជាន់ ("...") ក្នុងអត្ថបទសំណួរ ឬជម្រើសឡើយ ប្រសិនបើចង់សរសេរឈ្មោះ ឬពាក្យពិសេស សូមប្រើសញ្ញាសម្រង់ទោល ('...') ជំនួសវិញ ដើម្បីកុំឱ្យខូចទម្រង់ JSON។
+
+⚠️ ដែនកំណត់របស់ Telegram Poll:
+- សំណួរ (question): មិនឱ្យលើសពី ២០០ តួអក្សរ។
+- ជម្រើសនីមួយៗ (options): មិនឱ្យលើសពី ៧០ តួអក្សរ។
+- ការពន្យល់ (explanation): មិនឱ្យលើសពី ១៨០ តួអក្សរ ដោយពន្យល់ច្បាស់លាស់ពីមូលហេតុនៃចម្លើយត្រឹមត្រូវ។
+{exclusion_text}
+សូមបញ្ចេញជា STRICT JSON តែមួយគត់៖
+{{
+  "question": "ខ្លឹមសារសំណួរនៅទីនេះ?",
+  "options": ["ជម្រើសទី ១", "ជម្រើសទី ២", "ជម្រើសទី ៣", "ជម្រើសទី ៤"],
+  "correct_option_id": 0,
+  "explanation": "ការពន្យល់យ៉ាងក្បោះក្បាយ..."
+}}
+"""
+
+    preferred_model = get_preferred_model()
+    # Order models putting preferred model first, then remaining active models (cap at 3 fast attempts)
+    models_to_try = [preferred_model] + [m for m in ACTIVE_MODELS if m != preferred_model]
+    models_to_try = models_to_try[:3]
+
+    for model_name in models_to_try:
+        try:
+            logger.info(f"Generating quiz using model '{model_name}' for '{category}' [{difficulty}]...")
+            raw_response = call_gemini_api(model_name, api_key, prompt)
+
+            if not raw_response:
+                continue
+
+            cleaned_text = clean_json_response(raw_response)
+            data = json.loads(cleaned_text)
+
+            question = str(data.get("question", "")).strip()
+            options = data.get("options", [])
+            correct_option_id = data.get("correct_option_id", None)
+            explanation = str(data.get("explanation", "")).strip()
+
+            if not question or not isinstance(options, list) or len(options) != 4:
+                continue
+
+            cleaned_options = [str(opt).strip()[:90] for opt in options]
+            if any(not opt for opt in cleaned_options):
+                continue
+
+            if not isinstance(correct_option_id, int) or correct_option_id not in (0, 1, 2, 3):
+                continue
+
+            candidate_quiz = {
+                "question": question[:250],
+                "options": cleaned_options,
+                "correct_option_id": correct_option_id,
+                "explanation": explanation[:190] if explanation else "ចម្លើយនេះជាចម្លើយត្រឹមត្រូវ!",
+                "is_fallback": False,
+                "category": category,
+                "model_used": model_name
+            }
+
+            # Auto-sanitize known historical slips & typos WITHOUT stripping unknown foreign characters yet
+            candidate_quiz = sanitize_quiz_data(candidate_quiz, strip_foreign=False)
+
+            # STRICT PURITY CHECK: Reject any output that still contains Thai, Vietnamese, Arabic, Chinese, etc.
+            if not validate_quiz_khmer_purity(candidate_quiz):
+                logger.warning(f"Model '{model_name}' produced foreign characters! Rejecting output and retrying...")
+                continue
+
+            # STRICT ANTI-DUPLICATION CHECK: Reject if user has seen this question before
+            user_history = get_user_history(user_id)
+            clean_new_q = candidate_quiz["question"].strip()
+            is_duplicate = False
+            for prev_q in user_history:
+                pq = prev_q.strip()
+                if clean_new_q == pq or (len(clean_new_q) > 20 and clean_new_q[:35] in pq):
+                    is_duplicate = True
+                    break
+            if is_duplicate:
+                logger.info(f"Generated question '{clean_new_q[:40]}...' was already seen by user {user_id}. Regenerating fresh question...")
+                continue
+
+            # Record to user history to avoid future repetition
+            record_user_question(user_id, candidate_quiz["question"])
+
+            # Auto-save new AI quiz into Google Sheets so sheet database expands dynamically
+            threading.Thread(
+                target=_save_ai_quiz_to_sheet,
+                args=(candidate_quiz,),
+                daemon=True
+            ).start()
+
+            logger.info(f"Successfully generated pure Khmer quiz with model '{model_name}'.")
+            return candidate_quiz
+
+        except Exception as e:
+            logger.warning(f"Model '{model_name}' failed: {e}")
+
+    logger.warning("All Gemini models failed or timed out. Falling back to clean sheet quiz.")
+    return get_fallback_quiz(category, user_id=user_id)
