@@ -12,7 +12,7 @@ import json
 import random
 import logging
 import warnings
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple, Set
 
 # Suppress library deprecation warnings for cleaner logs
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -38,17 +38,22 @@ ACTIVE_MODELS = [
     "gemini-pro-latest"
 ]
 
-# Anti-duplication cache: user_id -> list of recently asked questions
-_user_asked_questions: Dict[int, List[str]] = {}
-MAX_USER_HISTORY = 150
+# Thread-safe anti-duplication & non-repeating subtopic deck per user
+_history_lock = threading.Lock()
+_user_asked_history: Dict[int, List[Dict[str, str]]] = {}
+_user_history_loaded: Set[int] = set()
+_user_subtopic_decks: Dict[Tuple[int, str], List[str]] = {}
+MAX_USER_HISTORY = 120
 
 # Category descriptions to guide Gemini prompt accuracy & realism
 CATEGORY_PROMPTS = {
     "🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)": (
         "វិញ្ញាសាប្រឡងជ្រើសរើសសិស្សមន្ត្រីក្រមការ ចូលរៀននៅសាលាភូមិន្ទរដ្ឋបាល (ERA / ស.ភ.រ)៖ "
-        "ប្រវត្តិ និងបេសកកម្មសាលាភូមិន្ទរដ្ឋបាល ច្បាប់ស្ដីពីសហលក្ខន្តិកៈមន្ត្រីរាជការស៊ីវិល (ក្របខណ្ឌ ក ខ គ វិន័យ និវត្តន៍) "
-        "រដ្ឋបាលសាធារណៈ និងនីតិរដ្ឋបាល ឋានានុក្រមលិខិតបទដ្ឋានគតិយុត្ត ច្បាប់គ្រប់គ្រងរដ្ឋបាលថ្នាក់ក្រោមជាតិ (ខេត្ត/ក្រុង/ស្រុក/ឃុំ) "
-        "យុទ្ធសាស្ត្របញ្ចកោណ ដំណាក់កាលទី១ ហិរញ្ញវត្ថុសាធារណៈ អភិបាលកិច្ចល្អ ម៉ាក្រូសេដ្ឋកិច្ច និងកិច្ចការអាស៊ាន"
+        "ប្រវត្តិ និងបេសកកម្មសាលាភូមិន្ទរដ្ឋបាល ច្បាប់ស្ដីពីសហលក្ខន្តិកៈមន្ត្រីរាជការស៊ីវិល (ក្របខណ្ឌ ក ខ គ វិន័យ និវត្តន៍ "
+        "ដោយស្ថានភាពទំនេរគ្មានបៀវត្សមិនគិតអតីតភាពឡើងថ្នាក់ទេ) រដ្ឋបាលសាធារណៈ និងនីតិរដ្ឋបាល "
+        "ឋានានុក្រមលិខិតបទដ្ឋានគតិយុត្ត ច្បាប់គ្រប់គ្រងរដ្ឋបាលថ្នាក់ក្រោមជាតិ (ខេត្ត/ក្រុង/ស្រុក/ឃុំ) "
+        "យុទ្ធសាស្ត្របញ្ចកោណ ដំណាក់កាលទី១ (បាវចនា ៥៖ កំណើន ការងារ សមធម៌ ប្រសិទ្ធភាព ចីរភាព) "
+        "ហិរញ្ញវត្ថុសាធារណៈ អភិបាលកិច្ចល្អ ម៉ាក្រូសេដ្ឋកិច្ច និងកិច្ចការអាស៊ាន"
     ),
     "🗿 ប្រវត្តិសាស្ត្រខ្មែរ": (
         "ប្រវត្តិសាស្ត្រខ្មែរគ្រប់សម័យកាល (សម័យហ្វូណន ចេនឡា អង្គរ សម័យកណ្តាល ឧដុង្គ លង្វែក "
@@ -94,26 +99,42 @@ CATEGORY_PROMPTS = {
 # Granular sub-topics to guarantee infinite variety & prevent question repetitions
 CATEGORY_SUBTOPICS: Dict[str, List[str]] = {
     "🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)": [
-        "ប្រវត្តិ និងបេសកកម្មសាលាភូមិន្ទរដ្ឋបាល (សាលាក្រមការ ១៩១៤, ១៩៥៦, ១៩៩៥, ក្រសួងមុខងារសាធារណៈ)",
-        "ច្បាប់ស្ដីពីសហលក្ខន្តិកៈមន្ត្រីរាជការស៊ីវិល ឆ្នាំ១៩៩៤ និងចំណាត់ថ្នាក់ក្របខណ្ឌ (ប្រភេទ ក ខ គ)",
-        "ស្ថានភាពរដ្ឋបាលទាំង ៣ របស់មន្ត្រីរាជការ (កំពុងបម្រើការងារ ក្រៅក្របខណ្ឌដើម ទំនេរគ្មានបៀវត្ស)",
-        "វិន័យ និងទណ្ឌកម្មខាងវិន័យមន្ត្រីរាជការស៊ីវិល (ទណ្ឌកម្មថ្នាក់ទី១ និងថ្នាក់ទី២)",
-        "លក្ខខណ្ឌចូលនិវត្តន៍មន្ត្រីរាជការស៊ីវិល (អាយុ ៦០ឆ្នាំ អតីតភាពការងារ ប្រាក់សោធននិវត្តន៍)",
-        "ក្រមសីលធម៌វិជ្ជាជីវៈមន្ត្រីរាជការ សម្បទាន កាតព្វកិច្ច និងវិសមិតភាពមុខងារ",
-        "ឋានានុក្រមលិខិតបទដ្ឋានគតិយុត្តកម្ពុជា (រដ្ឋធម្មនុញ្ញ ព្រះរាជក្រម ច្បាប់ ព្រះរាជក្រឹត្យ អនុក្រឹត្យ ប្រកាស ដីកា)",
-        "នីតិរដ្ឋបាល សេវាសាធារណៈ កិច្ចសន្យារដ្ឋបាល និងលិខិតរដ្ឋបាលឯកតោភាគី",
-        "រដ្ឋធម្មនុញ្ញកម្ពុជា ឆ្នាំ១៩៩៣ ព្រះមហាក្សត្រ អំណាចនីតិបញ្ញត្តិ នីតិប្រតិបត្តិ និងតុលាការ",
-        "ច្បាប់ស្ដីពីការរៀបចំ និងការប្រព្រឹត្តទៅនៃគណៈរដ្ឋមន្ត្រី និងតួនាទីក្រសួងស្ថាប័នជាតិ",
-        "ច្បាប់ស្ដីពីការគ្រប់គ្រងរដ្ឋបាលរាជធានី ខេត្ត ក្រុង ស្រុក ខណ្ឌ (ឆ្នាំ២០០៨) ក្រុមប្រឹក្សា និងគណៈអភិបាល",
-        "ច្បាប់ស្ដីពីការគ្រប់គ្រងរដ្ឋបាលឃុំ សង្កាត់ (ឆ្នាំ២០០១) កំណែទម្រង់វិមជ្ឈការ និងវិសហមជ្ឈការ",
-        "យុទ្ធសាស្ត្របញ្ចកោណ ដំណាក់កាលទី១ (២០២៣-២០២៨)៖ ស្នូល អភិបាលកិច្ច បាវចនាទាំង ៥ និងមុំទាំង ៥",
-        "អាទិភាពគន្លឹះទាំង ៥ នៃយុទ្ធសាស្ត្របញ្ចកោណ (មនុស្ស ផ្លូវ ទឹក ភ្លើង និងបច្ចេកវិទ្យា)",
-        "គោលការណ៍អភិបាលកិច្ចល្អ (Good Governance)៖ គណនេយ្យភាព តម្លាភាព នីតិរដ្ឋ ការចូលរួម",
-        "ហិរញ្ញវត្ថុសាធារណៈកម្ពុជា អាណាប័ក គណនេយ្យករសាធារណៈ វិសមិតភាព និងឆ្នាំថវិកាជាតិ",
-        "ប្រព័ន្ធបច្ចេកវិទ្យាព័ត៌មានសម្រាប់ការគ្រប់គ្រងហិរញ្ញវត្ថុសាធារណៈ (FMIS) និងចំណូល-ចំណាយរដ្ឋ",
-        "ម៉ាក្រូសេដ្ឋកិច្ចកម្ពុជា អតិផរណា ផលិតផលក្នុងស្រុកសរុប (GDP) គោលនយោបាយរូបិយវត្ថុ និងសារពើពន្ធ",
-        "កិច្ចការតំបន់ និងអន្តរជាតិ (ធម្មនុញ្ញអាស៊ាន សសរស្តម្ភទាំង ៣ អាស៊ាន និងអង្គការសហប្រជាជាតិ)",
-        "ការិយាល័យច្រកចេញចូលតែមួយ (OWSO) ការផ្ដល់សេវាសាធារណៈ និងការកែទម្រង់រដ្ឋបាលសាធារណៈ"
+        "បេសកកម្ម និងតួនាទីសាលាភូមិន្ទរដ្ឋបាលក្នុងការបណ្តុះបណ្តាលសិស្សមន្ត្រី និងវិក្រឹត្យការមន្ត្រីរាជការ",
+        "ក្របខណ្ឌសិស្សមន្ត្រីជាន់ខ្ពស់ និងសិស្សមន្ត្រីក្រមការ (លក្ខខណ្ឌសញ្ញាបត្រ និងការចាត់តាំងក្របខណ្ឌ)",
+        "ចំណាត់ថ្នាក់ក្របខណ្ឌមន្ត្រីរាជការស៊ីវិល (ប្រភេទ ក, ខ, គ) និងចំនួនថ្នាក់ក្នុងឋានន្តរស័ក្តិ",
+        "ការឡើងថ្នាក់ និងការឡើងឋានន្តរស័ក្តិរបស់មន្ត្រីរាជការស៊ីវិល (តាមអតីតភាព និងតាមការជ្រើសរើស)",
+        "ស្ថានភាពកំពុងបម្រើការងារ និងស្ថានភាពស្ថិតនៅក្រៅក្របខណ្ឌដើម (Out of Original Framework)",
+        "ស្ថានភាពទំនេរគ្មានបៀវត្ស (Leave Without Pay) និងផលវិបាកលើប្រាក់បៀវត្ស និងអតីតភាព",
+        "ទណ្ឌកម្មខាងវិន័យថ្នាក់ទី១ និងថ្នាក់ទី២ នៃច្បាប់សហលក្ខន្តិកៈមន្ត្រីរាជការស៊ីវិល",
+        "លក្ខខណ្ឌចូលនិវត្តន៍មន្ត្រីរាជការ (អាយុ ៦០ឆ្នាំ អតីតភាព ២០ឆ្នាំ ឬចូលនិវត្តន៍មុនអាយុ ៣០ឆ្នាំ)",
+        "សិទ្ធិ និងកាតព្វកិច្ចរបស់មន្ត្រីរាជការស៊ីវិល (ការរក្សាការសម្ងាត់វិជ្ជាជីវៈ និងគោរពឋានានុក្រម)",
+        "ព្រះរាជក្រម និងព្រះរាជក្រឹត្យ (ភាពខុសគ្នា នីតិវិធីចេញផ្សាយ និងដែនអនុវត្ត)",
+        "អនុក្រឹត្យ ប្រកាស សារាចរ និងដីការដ្ឋបាល (អ្នកចុះហត្ថលេខា និងឋានានុក្រមគតិយុត្ត)",
+        "ស្ថាប័ននីតិបញ្ញត្តិ៖ រដ្ឋសភា និងព្រឹទ្ធសភា (សមាសភាព អាណត្តិ និងនីតិវិធីអនុម័តច្បាប់)",
+        "ក្រុមប្រឹក្សាធម្មនុញ្ញ និងឧត្តមក្រុមប្រឹក្សានៃអង្គចៅក្រម (សមាសភាព និងសមត្ថកិច្ច)",
+        "គណៈរដ្ឋមន្ត្រី និងតួនាទីទីស្តីការគណៈរដ្ឋមន្ត្រី (នីតិវិធីស្នើសេចក្តីព្រាងច្បាប់)",
+        "គណៈកម្មាធិការជាតិរៀបចំការបោះឆ្នោត (គ.ជ.ប) និងប្រព័ន្ធបោះឆ្នោតសកល/អសកលនៅកម្ពុជា",
+        "ច្បាប់ស្ដីពីការគ្រប់គ្រងរដ្ឋបាលរាជធានី ខេត្ត ក្រុង ស្រុក ខណ្ឌ (សមត្ថកិច្ចក្រុមប្រឹក្សា និងគណៈអភិបាល)",
+        "ច្បាប់ស្ដីពីការគ្រប់គ្រងរដ្ឋបាលឃុំ-សង្កាត់ (ការបោះឆ្នោតជ្រើសរើសក្រុមប្រឹក្សា និងតួនាទីមេឃុំ)",
+        "គោលនយោបាយវិមជ្ឈការ និងវិសហមជ្ឈការ (គ.ជ.អ.ប / NCDD និងការផ្ទេរមុខងារ)",
+        "លិខិតរដ្ឋបាលឯកតោភាគី និងកិច្ចសន្យារដ្ឋបាល (លក្ខខណ្ឌនីត្យានុកូលភាពក្នុងនីតិរដ្ឋបាល)",
+        "បណ្តឹងរដ្ឋបាល (បណ្តឹងតវ៉ាទៅស្ថាប័នសាមី និងបណ្តឹងឋានានុក្រម)",
+        "សសរស្តម្ភ និងមុំទាំង ៥ នៃយុទ្ធសាស្ត្របញ្ចកោណ ដំណាក់កាលទី១ (២០២៣-២០២៨)",
+        "បាវចនា ៥ (កំណើន ការងារ សមធម៌ ប្រសិទ្ធភាព ចីរភាព) និងអាទិភាពគន្លឹះ ៥ នៃយុទ្ធសាស្ត្របញ្ចកោណ",
+        "ចក្ខុវិស័យកម្ពុជាឆ្នាំ ២០៣០ និងឆ្នាំ ២០៥០ (ប្រទេសចំណូលមធ្យមកម្រិតខ្ពស់ និងចំណូលខ្ពស់)",
+        "គោលការណ៍អភិបាលកិច្ចល្អ (គណនេយ្យភាព តម្លាភាព នីតិរដ្ឋ និងការចូលរួម)",
+        "ច្បាប់ស្ដីពីការប្រឆាំងអំពើពុករលួយ និងតួនាទីអង្គភាពប្រឆាំងអំពើពុករលួយ (ACU)",
+        "ច្បាប់ស្ដីពីប្រព័ន្ធហិរញ្ញវត្ថុសាធារណៈ (អាណាប័ក គណនេយ្យករសាធារណៈ និងឆ្នាំថវិកា)",
+        "ចំណូលសារពើពន្ធ និងចំណូលមិនមែនសារពើពន្ធក្នុងថវិកាជាតិកម្ពុជា",
+        "ប្រព័ន្ធបច្ចេកវិទ្យាព័ត៌មានសម្រាប់ការគ្រប់គ្រងហិរញ្ញវត្ថុសាធារណៈ (FMIS) និងលទ្ធកម្មសាធារណៈ",
+        "ម៉ាក្រូសេដ្ឋកិច្ចកម្ពុជា៖ ផលិតផលក្នុងស្រុកសរុប (GDP), អតិផរណា និងតុល្យភាពពាណិជ្ជកម្ម",
+        "គោលនយោបាយរូបិយវត្ថុរបស់ធនាគារជាតិនៃកម្ពុជា និងការលើកកម្ពស់ប្រាក់រៀល",
+        "ការិយាល័យច្រកចេញចូលតែមួយ (OWSO) និងអ្នកសម្របសម្រួលកិច្ចការរដ្ឋបាល",
+        "កម្មវិធីជាតិកែទម្រង់រដ្ឋបាលសាធារណៈ និងការប្រឡងជ្រើសរើសមន្ត្រីផ្អែកលើគុណាធិបតេយ្យ",
+        "របបសន្តិសុខសង្គមសម្រាប់មន្ត្រីសាធារណៈ (ប.ស.ស / ប្រាក់សោធន និងហានិភ័យការងារ)",
+        "តួនាទីរបស់កម្ពុជាក្នុងអាស៊ាន (ធម្មនុញ្ញអាស៊ាន សសរស្តម្ភទាំង ៣ និងកិច្ចប្រជុំកំពូល)",
+        "ទំនាក់ទំនងអន្តរជាតិ (អង្គការសហប្រជាជាតិ UN, WTO, RCEP និងកិច្ចព្រមព្រៀងពាណិជ្ជកម្មសេរី)",
+        "រដ្ឋធម្មនុញ្ញកម្ពុជា ជំពូកទី៣៖ សិទ្ធិ និងករណីយកិច្ចរបស់ប្រជាពលរដ្ឋខ្មែរ"
     ],
     "🗿 ប្រវត្តិសាស្ត្រខ្មែរ": [
         "សម័យនគរភ្នំ (ហ្វូណន) ព្រះបាទហ៊ុនទៀន ព្រះនាងលីវយី កំពង់ផែអូរកែវ",
@@ -283,6 +304,7 @@ KHMER_TYPO_CORRECTIONS = {
     "ចំនូន": "ចំនួន",
     "កំុ": "កុំ",
     "សំនួរ": "សំណួរ",
+    "ៃន": "នៃ",
 }
 
 # Unicode ranges for foreign non-Khmer, non-ASCII scripts:
@@ -411,70 +433,263 @@ def clean_json_response(raw_text: str) -> str:
 
 
 def _save_ai_quiz_to_sheet(quiz_data: Dict[str, Any]):
-    """Save newly generated AI quiz into Google Sheets in background so the sheet question bank expands."""
+    """Save newly generated AI quiz into Google Sheets only if not semantically duplicate."""
     try:
         options = quiz_data.get("options", [])
         if len(options) != 4:
             return
+        cat = quiz_data.get("category", "🎲 ចម្រុះ")
+        q_text = quiz_data.get("question", "")
+        corr_idx = int(quiz_data.get("correct_option_id", 0))
+        ans_text = options[corr_idx] if 0 <= corr_idx < 4 else options[0]
+
+        existing = db.get_fallback_quizzes(cat)
+        opt_keys = ["Option_A", "Option_B", "Option_C", "Option_D"]
+        existing_items = [
+            {
+                "q": str(row.get("Question", "")),
+                "a": str(row.get(opt_keys[int(row.get("Correct_Index", 0))] if 0 <= int(row.get("Correct_Index", 0)) < 4 else "Option_A", ""))
+            }
+            for row in existing
+        ]
+        if is_question_duplicate(q_text, ans_text, existing_items):
+            logger.debug(f"Skipping sheet save; semantically similar question already exists: '{q_text[:40]}...'")
+            return
+
         db.add_fallback_quiz(
-            category=quiz_data.get("category", "🎲 ចម្រុះ"),
-            question=quiz_data.get("question", ""),
+            category=cat,
+            question=q_text,
             opt_a=options[0],
             opt_b=options[1],
             opt_c=options[2],
             opt_d=options[3],
-            correct_index=int(quiz_data.get("correct_option_id", 0)),
+            correct_index=corr_idx,
             explanation=quiz_data.get("explanation", "")
         )
     except Exception as e:
         logger.debug(f"Could not async-save AI quiz to sheet: {e}")
 
-def record_user_question(user_id: Optional[int], question_text: str):
-    """Remember recently asked questions to avoid repetitions for the user."""
+_KHMER_BOILERPLATE = (
+    "យោងតាម", "ស្របតាម", "នៅក្នុង", "ក្នុង", "តើ", "ណាមួយ", "ណាខ្លះ", "អ្វីខ្លះ",
+    "ដូចម្តេច", "ដូចម្ដេច", "យ៉ាងណា", "យ៉ាងដូចម្ដេច", "នៃព្រះរាជាណាចក្រកម្ពុជា",
+    "នៅប្រទេសកម្ពុជា", "នៅកម្ពុជា", "របស់", "ដែល", "និង", "សម្រាប់", "ខាងក្រោមនេះ",
+    "ខាងក្រោម", "ជាអ្វី", "មានអ្វីខ្លះ", "មានប៉ុន្មាន", "នៅឆ្នាំណា", "ក្នុងឆ្នាំណា"
+)
+
+
+def _normalize_khmer_for_similarity(text: str) -> str:
+    """Normalize Khmer text by removing question boilerplate, spaces, and punctuation."""
+    if not text:
+        return ""
+    res = str(text).lower().strip()
+    for phrase in _KHMER_BOILERPLATE:
+        res = res.replace(phrase, "")
+    res = re.sub(r"[\s\?\!\.,;:'\"()\[\]«»។៖ៗ\-_]+", "", res)
+    return res
+
+
+def _char_ngrams(text: str, n: int = 3) -> Set[str]:
+    """Build character n-gram set for language-agnostic Khmer similarity matching."""
+    if len(text) < n:
+        return {text} if text else set()
+    return {text[i:i + n] for i in range(len(text) - n + 1)}
+
+
+def is_question_duplicate(
+    new_question: str,
+    new_answer: str,
+    history_items: List[Dict[str, str]]
+) -> bool:
+    """
+    Detect exact, paraphrased, or same-concept/same-answer duplicate questions.
+    Prevents asking the same question with slightly reworded phrasing.
+    """
+    clean_q = (new_question or "").strip()
+    clean_a = (new_answer or "").strip()
+    if not clean_q or not history_items:
+        return False
+
+    norm_new_q = _normalize_khmer_for_similarity(clean_q)
+    norm_new_a = _normalize_khmer_for_similarity(clean_a)
+    new_ngrams = _char_ngrams(norm_new_q, 3)
+
+    for item in history_items:
+        prev_q = str(item.get("q", "")).strip()
+        prev_a = str(item.get("a", "")).strip()
+        if not prev_q:
+            continue
+
+        if clean_q == prev_q:
+            return True
+
+        norm_prev_q = _normalize_khmer_for_similarity(prev_q)
+        if not norm_new_q or not norm_prev_q:
+            continue
+
+        if norm_new_q == norm_prev_q:
+            return True
+
+        prev_ngrams = _char_ngrams(norm_prev_q, 3)
+        union_len = len(new_ngrams | prev_ngrams)
+        if union_len == 0:
+            continue
+        jaccard = len(new_ngrams & prev_ngrams) / union_len
+
+        # Check if answers are identical or strongly overlapping
+        same_or_similar_ans = False
+        has_both_answers = bool(norm_new_a and prev_a)
+        if has_both_answers:
+            norm_prev_a = _normalize_khmer_for_similarity(prev_a)
+            if norm_prev_a:
+                same_or_similar_ans = (norm_new_a == norm_prev_a)
+                if not same_or_similar_ans and len(norm_new_a) >= 4 and len(norm_prev_a) >= 4:
+                    ans_ng_new = _char_ngrams(norm_new_a, 3)
+                    ans_ng_prev = _char_ngrams(norm_prev_a, 3)
+                    ans_union = len(ans_ng_new | ans_ng_prev)
+                    if ans_union > 0 and (len(ans_ng_new & ans_ng_prev) / ans_union) >= 0.50:
+                        same_or_similar_ans = True
+
+        # Same/similar answer + shared topic stem -> same fact tested twice
+        if same_or_similar_ans and jaccard >= 0.24:
+            return True
+
+        # Distinct answers (e.g. different ASEAN capitals) -> only reject if nearly word-for-word identical
+        # If answers are unavailable (e.g. legacy string history), use strict stem overlap threshold
+        stem_threshold = 0.86 if has_both_answers else 0.58
+        if jaccard >= stem_threshold:
+            return True
+
+    return False
+
+
+def get_user_history_items(user_id: Optional[int]) -> List[Dict[str, str]]:
+    """
+    Retrieve asked question+answer history for the user, lazily hydrating
+    from Google Sheets User_History once per process boot so restarts never forget.
+    """
     if not user_id:
-        return
-    if user_id not in _user_asked_questions:
-        _user_asked_questions[user_id] = []
-    _user_asked_questions[user_id].append(question_text.strip())
-    if len(_user_asked_questions[user_id]) > MAX_USER_HISTORY:
-        _user_asked_questions[user_id].pop(0)
+        return []
+
+    need_load = False
+    with _history_lock:
+        if user_id not in _user_history_loaded:
+            _user_history_loaded.add(user_id)
+            need_load = True
+
+    if need_load:
+        try:
+            persisted = db.get_user_question_history(user_id)
+            if persisted:
+                with _history_lock:
+                    existing = _user_asked_history.get(user_id, [])
+                    merged = persisted + [e for e in existing if e not in persisted]
+                    _user_asked_history[user_id] = merged[-MAX_USER_HISTORY:]
+                logger.info(f"Hydrated {len(persisted)} persisted history items for user {user_id}.")
+        except Exception as e:
+            logger.debug(f"Could not hydrate history for user {user_id}: {e}")
+
+    with _history_lock:
+        return list(_user_asked_history.get(user_id, []))
 
 
 def get_user_history(user_id: Optional[int]) -> List[str]:
-    """Retrieve list of recently asked questions for the user."""
-    if not user_id or user_id not in _user_asked_questions:
-        return []
-    return _user_asked_questions[user_id]
+    """Retrieve list of recently asked question strings for the user."""
+    return [item.get("q", "") for item in get_user_history_items(user_id) if item.get("q")]
+
+
+def record_user_question(user_id: Optional[int], question_text: str, answer_text: str = ""):
+    """Remember recently asked questions+answers and persist asynchronously to Google Sheets."""
+    if not user_id or not question_text:
+        return
+
+    # Ensure persisted history is hydrated first so we don't overwrite prior history
+    get_user_history_items(user_id)
+
+    entry = {"q": question_text.strip(), "a": str(answer_text or "").strip()}
+    with _history_lock:
+        if user_id not in _user_asked_history:
+            _user_asked_history[user_id] = []
+        _user_asked_history[user_id].append(entry)
+        if len(_user_asked_history[user_id]) > MAX_USER_HISTORY:
+            _user_asked_history[user_id] = _user_asked_history[user_id][-MAX_USER_HISTORY:]
+        snapshot = list(_user_asked_history[user_id])
+
+    # Async persist so quiz delivery stays instant
+    threading.Thread(
+        target=db.save_user_question_history,
+        args=(user_id, snapshot),
+        daemon=True
+    ).start()
+
+
+def _pop_next_subtopic(user_id: Optional[int], category: str) -> Optional[str]:
+    """
+    Draw the next subtopic from a per-user shuffled non-repeating deck.
+    Guarantees every subtopic in the category is visited before any repeats.
+    """
+    subtopics = CATEGORY_SUBTOPICS.get(category, CATEGORY_SUBTOPICS.get("🎲 សំណួរចម្រុះ", []))
+    if not subtopics:
+        return None
+
+    deck_key = (int(user_id or 0), category)
+    with _history_lock:
+        deck = _user_subtopic_decks.get(deck_key)
+        if not deck:
+            deck = list(subtopics)
+            random.shuffle(deck)
+            _user_subtopic_decks[deck_key] = deck
+        return deck.pop()
 
 
 def get_fallback_quiz(category: str = "🎲 ចម្រុះ", user_id: Optional[int] = None) -> Dict[str, Any]:
     """
     Retrieve an unrepeated fallback quiz from the Google Sheets database.
-    Guarantees zero Thai characters.
+    Uses semantic + answer deduplication so users do not see repeated concepts.
     """
     logger.info(f"Retrieving clean fallback quiz for category '{category}' (User: {user_id})...")
     quizzes = db.get_fallback_quizzes(category)
     if not quizzes:
         quizzes = db.get_fallback_quizzes()  # all categories
 
-    # Filter out any quiz that might have Thai characters
+    # Filter out any quiz that might have foreign characters
     clean_quizzes = [
         q for q in quizzes
-        if not contains_thai_characters(q.get("Question", ""))
-        and not any(contains_thai_characters(q.get(k, "")) for k in ["Option_A", "Option_B", "Option_C", "Option_D", "Explanation"])
+        if not contains_foreign_characters(q.get("Question", ""))
+        and not any(contains_foreign_characters(q.get(k, "")) for k in ["Option_A", "Option_B", "Option_C", "Option_D", "Explanation"])
     ]
     if not clean_quizzes:
         clean_quizzes = quizzes
 
     if clean_quizzes:
-        user_history = set(get_user_history(user_id))
-        unseen_quizzes = [q for q in clean_quizzes if q.get("Question", "").strip() not in user_history]
+        history_items = get_user_history_items(user_id)
+        opt_keys = ["Option_A", "Option_B", "Option_C", "Option_D"]
+
+        def _ans_for(q_row: Dict[str, Any]) -> str:
+            idx = int(q_row.get("Correct_Index", 0))
+            return str(q_row.get(opt_keys[idx] if 0 <= idx < 4 else "Option_A", ""))
+
+        unseen_quizzes = [
+            q for q in clean_quizzes
+            if not is_question_duplicate(q.get("Question", ""), _ans_for(q), history_items)
+        ]
+
+        # If all quizzes in this category were seen, try pulling unseen quizzes from any category
+        if not unseen_quizzes and len(clean_quizzes) < 25:
+            all_quizzes = db.get_fallback_quizzes()
+            unseen_other = [
+                q for q in all_quizzes
+                if not contains_foreign_characters(q.get("Question", ""))
+                and not is_question_duplicate(q.get("Question", ""), _ans_for(q), history_items)
+            ]
+            if unseen_other and category in ("🎲 ចម្រុះ", "🎲 សំណួរចម្រុះ"):
+                unseen_quizzes = unseen_other
 
         pool = unseen_quizzes if unseen_quizzes else clean_quizzes
         selected = random.choice(pool)
 
         q_text = selected.get("Question", "តើប្រទេសកម្ពុជាមានរាជធានីឈ្មោះអ្វី?")
-        record_user_question(user_id, q_text)
+        ans_text = _ans_for(selected)
+        record_user_question(user_id, q_text, ans_text)
 
         return {
             "question": q_text,
@@ -492,7 +707,8 @@ def get_fallback_quiz(category: str = "🎲 ចម្រុះ", user_id: Option
 
     # Safe in-memory fallback
     q_text = "តើប្រាសាទអង្គរវត្តត្រូវបានកសាងឡើងក្នុងរជ្ជកាលព្រះមហាក្សត្រអង្គណា?"
-    record_user_question(user_id, q_text)
+    ans_text = "ព្រះបាទសូរ្យវរ្ម័នទី ២"
+    record_user_question(user_id, q_text, ans_text)
     return {
         "question": q_text,
         "options": [
@@ -509,13 +725,13 @@ def get_fallback_quiz(category: str = "🎲 ចម្រុះ", user_id: Option
 
 
 def call_gemini_api(model_name: str, api_key: str, prompt: str) -> Optional[str]:
-    """Execute direct HTTPS POST to Gemini REST API with fast 4.5s timeout and JSON mode."""
+    """Execute direct HTTPS POST to Gemini REST API with fast 7.0s timeout and JSON mode."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "responseMimeType": "application/json",
-            "temperature": 0.85,
+            "temperature": 0.9,
             "maxOutputTokens": 700
         }
     }
@@ -533,51 +749,45 @@ def call_gemini_api(model_name: str, api_key: str, prompt: str) -> Optional[str]
         else:
             logger.warning(f"Gemini API model {model_name} returned status {response.status_code}: {response.text[:120]}")
     except requests.exceptions.Timeout:
-        logger.warning(f"Model {model_name} call timed out (>4.5s). Fast-cascading...")
+        logger.warning(f"Model {model_name} call timed out (>7.0s). Fast-cascading...")
     except Exception as ex:
         logger.warning(f"Model {model_name} error: {ex}")
     return None
 
 
-def generate_quiz(
-    category: str = "📚 ចំណេះដឹងទូទៅ",
-    difficulty: str = "🟡 មធ្យម",
-    user_id: Optional[int] = None
-) -> Dict[str, Any]:
-    """
-    Generate a culturally authentic, natural Khmer quiz question using Gemini API.
-    Guarantees:
-    1. Ultra-fast generation (typically ~1 to 1.5 seconds).
-    2. Zero Thai characters (strictly enforced & regex-verified).
-    3. Sensible, realistic, dignified questions matching Cambodian reality.
-    4. No question repetitions for the user.
-    """
-    api_key = get_gemini_api_key()
-    if not api_key:
-        logger.warning("Gemini API key is not configured. Falling back to local/sheet quiz.")
-        return get_fallback_quiz(category, user_id=user_id)
-
-    category_detail = CATEGORY_PROMPTS.get(category, CATEGORY_PROMPTS["🎲 ចម្រុះ"])
-    difficulty_label = DIFFICULTY_MAPPING.get(difficulty, difficulty)
-
-    # Exclude recent questions from prompt
-    recent_questions = get_user_history(user_id)
-    exclusion_text = ""
-    if recent_questions:
-        # Exclude up to last 20 questions so model never loops back after 5-6 questions
-        sample_recent = recent_questions[-20:]
-        formatted_list = "\n".join(f"- {q}" for q in sample_recent)
-        exclusion_text = f"\n⚠️ បម្រាមដាច់ខាត៖ ហាមបង្កើតសំណួរដែលដដែលៗ ឬស្រដៀងនឹងសំណួរខាងក្រោមនេះជាដាច់ខាត៖\n{formatted_list}\n"
-
-    # Inject random granular sub-topic for rich variety
-    subtopics = CATEGORY_SUBTOPICS.get(category, CATEGORY_SUBTOPICS.get("🎲 សំណួរចម្រុះ", []))
+def _build_quiz_prompt(
+    category: str,
+    category_detail: str,
+    difficulty_label: str,
+    chosen_subtopic: Optional[str],
+    history_items: List[Dict[str, str]]
+) -> str:
+    """Build strict Khmer prompt with fresh subtopic directive and broad duplicate exclusions."""
     subtopic_directive = ""
-    if subtopics:
-        chosen_subtopic = random.choice(subtopics)
-        subtopic_directive = f"\n🎯 ប្រធានបទរងជាក់លាក់ដែលត្រូវផ្ដោតលើកនេះ (Specific Sub-Topic Focus)៖ «{chosen_subtopic}»\n(សូមបង្កើតសំណួរថ្មីប្លែក ទំនង និងទាក់ទងនឹងប្រធានបទរងនេះផ្ទាល់ មិនឱ្យជាន់សំណួរចាស់ឡើយ)\n"
+    if chosen_subtopic:
+        subtopic_directive = (
+            f"\n🎯 ប្រធានបទរងជាក់លាក់ដែលត្រូវផ្ដោតលើកនេះ (Specific Sub-Topic Focus)៖ «{chosen_subtopic}»\n"
+            f"(សូមបង្កើតសំណួរថ្មីប្លែក ទំនង និងទាក់ទងនឹងប្រធានបទរងនេះផ្ទាល់ មិនឱ្យជាន់សំណួរ ឬចម្លើយចាស់ឡើយ)\n"
+        )
 
-    # Strict prompt emphasizing Khmer purity and realistic sensible question logic
-    prompt = f"""អ្នកគឺជាសាស្ត្រាចារ្យ និងជាអ្នកជំនាញបង្កើតវិញ្ញាសាតេស្តសមត្ថភាពកម្រិតជាតិប្រចាំប្រទេសកម្ពុជា។
+    exclusion_text = ""
+    if history_items:
+        sample_recent = history_items[-40:]
+        formatted_q = "\n".join(f"- {item.get('q', '')}" for item in sample_recent if item.get("q"))
+        recent_answers = []
+        for item in history_items[-25:]:
+            ans = str(item.get("a", "")).strip()
+            if ans and ans not in recent_answers:
+                recent_answers.append(ans)
+        ans_block = ""
+        if recent_answers:
+            ans_block = "\n🚫 ហាមបង្កើតសំណួរដែលមានចម្លើយដដែលដូចខាងក្រោម (ប្ដូរប្រធានបទ/មុខវិជ្ជាថ្មី)៖ " + ", ".join(recent_answers) + "\n"
+        exclusion_text = (
+            f"\n⚠️ បម្រាមដាច់ខាត៖ ហាមបង្កើតសំណួរដែលដដែលៗ ស្រដៀង ឬគ្រាន់តែប្តូរពាក្យពីសំណួរខាងក្រោមនេះជាដាច់ខាត៖\n"
+            f"{formatted_q}\n{ans_block}"
+        )
+
+    return f"""អ្នកគឺជាសាស្ត្រាចារ្យ និងជាអ្នកជំនាញបង្កើតវិញ្ញាសាតេស្តសមត្ថភាពកម្រិតជាតិប្រចាំប្រទេសកម្ពុជា។
 សូមបង្កើតសំណួរពហុជ្រើសរើស (Multiple Choice Quiz) ដ៏មានគុណភាពខ្ពស់ ទំនងត្រឹមត្រូវ ១ សំណួរ តាមលក្ខខណ្ឌដូចខាងក្រោម៖
 
 - ប្រធានបទ / Category: {category} ({category_detail})
@@ -592,7 +802,7 @@ def generate_quiz(
    - ឈ្មោះប្រវត្តិសាស្ត្រខ្មែរត្រូវសរសេរជាអក្សរខ្មែរត្រឹមត្រូវ (ឧទាហរណ៍៖ ព្រះនាងជយរាជចូឌាមណី [ហាមសរសេរលាយអក្សរថៃ], ព្រះបាទជ័យវរ្ម័ន, ប្រាសាទតាព្រហ្ម, ប្រាសាទព្រះខ័ន)។
    - ពាក្យបច្ចេកទេស (ដូចជា IP, DNS, Wi-Fi, MAC, RAM, CPU) ត្រូវសរសេរជាអក្សរខ្មែរ ហើយបើចង់បន្ថែមពាក្យអង់គ្លេស ត្រូវសរសេរជាអក្សរឡាតាំងក្នុងវង់ក្រចកតែប៉ុណ្ណោះ ដូចជា: 'អាសយដ្ឋាន អាយភី (IP Address)', 'អាសយដ្ឋាន យូអរអិល (URL)'។ ហាមបកប្រែជាអក្សរអារ៉ាប់ ឬភាសាបរទេសផ្សេងដាច់ខាត!
 3. ហាមសរសេរពាក្យខុសអក្ខរាវិរុទ្ធខ្មែរដាច់ខាត។
-4. សំណួរត្រូវតែមានន័យសមរម្យ ទំនង ស៊ីសង្វាក់គ្នា និងជាការពិតក្នុងសង្គមកម្ពុជា (ហាមបង្កើតសំណួរគ្មានន័យ ឬចម្លែកៗ)។
+4. សំណួរត្រូវតែមានន័យសមរម្យ ទំនង ស៊ីសង្វាក់គ្នា និងជាការពិតក្នុងសង្គមកម្ពុជា (ហាមបង្កើតសំណួរគ្មានន័យ ឬបង្កើតចម្លើយក្លែងក្លាយខុសពីច្បាប់ពិត)។
 5. ជម្រើសទាំង ៤ (Options): ត្រូវមានចម្លើយត្រឹមត្រូវពិតប្រាកដ ១ និងចម្លើយបោក ៣ ផ្សេងទៀតដែលសមហេតុផល ទំនងគួរឱ្យជឿ មិនមែនជាពាក្យផ្តេសផ្តាស។
 6. ហាមប្រើសញ្ញាសម្រង់ពីរជាន់ ("...") ក្នុងអត្ថបទសំណួរ ឬជម្រើសឡើយ ប្រសិនបើចង់សរសេរឈ្មោះ ឬពាក្យពិសេស សូមប្រើសញ្ញាសម្រង់ទោល ('...') ជំនួសវិញ ដើម្បីកុំឱ្យខូចទម្រង់ JSON។
 
@@ -610,6 +820,25 @@ def generate_quiz(
 }}
 """
 
+
+def generate_quiz(
+    category: str = "📚 ចំណេះដឹងទូទៅ",
+    difficulty: str = "🟡 មធ្យម",
+    user_id: Optional[int] = None
+) -> Dict[str, Any]:
+    """
+    Generate a culturally authentic, non-repeating Khmer quiz question using Gemini API.
+    Uses a per-user shuffled subtopic deck, persistent history, and semantic deduplication.
+    """
+    api_key = get_gemini_api_key()
+    if not api_key:
+        logger.warning("Gemini API key is not configured. Falling back to local/sheet quiz.")
+        return get_fallback_quiz(category, user_id=user_id)
+
+    category_detail = CATEGORY_PROMPTS.get(category, CATEGORY_PROMPTS["🎲 ចម្រុះ"])
+    difficulty_label = DIFFICULTY_MAPPING.get(difficulty, difficulty)
+    history_items = get_user_history_items(user_id)
+
     preferred_model = get_preferred_model()
     # Order models putting preferred model first, then remaining active models (cap at 3 fast attempts)
     models_to_try = [preferred_model] + [m for m in ACTIVE_MODELS if m != preferred_model]
@@ -617,6 +846,16 @@ def generate_quiz(
 
     for model_name in models_to_try:
         try:
+            # Draw a fresh, unvisited subtopic on EVERY attempt so retries never repeat the same topic
+            chosen_subtopic = _pop_next_subtopic(user_id, category)
+            prompt = _build_quiz_prompt(
+                category=category,
+                category_detail=category_detail,
+                difficulty_label=difficulty_label,
+                chosen_subtopic=chosen_subtopic,
+                history_items=history_items
+            )
+
             logger.info(f"Generating quiz using model '{model_name}' for '{category}' [{difficulty}]...")
             raw_response = call_gemini_api(model_name, api_key, prompt)
 
@@ -659,34 +898,33 @@ def generate_quiz(
                 logger.warning(f"Model '{model_name}' produced foreign characters! Rejecting output and retrying...")
                 continue
 
-            # STRICT ANTI-DUPLICATION CHECK: Reject if user has seen this question before
-            user_history = get_user_history(user_id)
+            # SEMANTIC + ANSWER ANTI-DUPLICATION CHECK against latest user history
+            latest_history = get_user_history_items(user_id)
             clean_new_q = candidate_quiz["question"].strip()
-            is_duplicate = False
-            for prev_q in user_history:
-                pq = prev_q.strip()
-                if clean_new_q == pq or (len(clean_new_q) > 20 and clean_new_q[:35] in pq):
-                    is_duplicate = True
-                    break
-            if is_duplicate:
-                logger.info(f"Generated question '{clean_new_q[:40]}...' was already seen by user {user_id}. Regenerating fresh question...")
+            clean_new_ans = candidate_quiz["options"][correct_option_id].strip()
+            if is_question_duplicate(clean_new_q, clean_new_ans, latest_history):
+                logger.info(
+                    f"Generated question '{clean_new_q[:40]}...' is semantically/conceptually duplicate "
+                    f"for user {user_id}. Switching subtopic and regenerating..."
+                )
+                history_items = latest_history
                 continue
 
-            # Record to user history to avoid future repetition
-            record_user_question(user_id, candidate_quiz["question"])
+            # Record question + answer to persistent user history
+            record_user_question(user_id, clean_new_q, clean_new_ans)
 
-            # Auto-save new AI quiz into Google Sheets so sheet database expands dynamically
+            # Auto-save new AI quiz into Google Sheets only if not semantically duplicate in sheet
             threading.Thread(
                 target=_save_ai_quiz_to_sheet,
                 args=(candidate_quiz,),
                 daemon=True
             ).start()
 
-            logger.info(f"Successfully generated pure Khmer quiz with model '{model_name}'.")
+            logger.info(f"Successfully generated pure, unique Khmer quiz with model '{model_name}'.")
             return candidate_quiz
 
         except Exception as e:
             logger.warning(f"Model '{model_name}' failed: {e}")
 
-    logger.warning("All Gemini models failed or timed out. Falling back to clean sheet quiz.")
+    logger.warning("All Gemini models failed or produced duplicates. Falling back to clean sheet quiz.")
     return get_fallback_quiz(category, user_id=user_id)

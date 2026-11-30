@@ -77,6 +77,22 @@ def test_ai_service_fallback_and_validation():
     assert ai_service.validate_quiz_khmer_purity(dirty_th) is False, "Must reject Thai characters!"
     logger.info("Foreign script purity rejection (VN/TH): PASSED")
 
+    # Test semantic & answer-concept deduplication
+    hist = [{"q": "តើសាលាភូមិន្ទរដ្ឋបាល ដែលជាគ្រឹះស្ថានបណ្ដុះបណ្ដាលមន្ត្រីរាជការសាធារណៈ ត្រូវបានបង្កើតឡើងដំបូងក្នុងឈ្មោះ 'សាលាក្រមការ' នៅឆ្នាំណា?", "a": "ឆ្នាំ១៩១៤"}]
+    paraphrased_q = "តើសាលាភូមិន្ទរដ្ឋបាលត្រូវបានបង្កើតឡើងដំបូងក្នុងឈ្មោះ 'សាលាក្រមការ' នៅឆ្នាំណា?"
+    assert ai_service.is_question_duplicate(paraphrased_q, "ឆ្នាំ ១៩១៤", hist) is True, "Must reject paraphrased duplicate!"
+    asean_hist = [{"q": "តើប្រទេសសមាជិកអាស៊ានមួយណាដែលមានរាជធានីឈ្មោះថា ណៃពិដោ?", "a": "មីយ៉ាន់ម៉ា"}]
+    diff_asean_q = "តើប្រទេសសមាជិកអាស៊ានមួយណាដែលមានរាជធានីឈ្មោះថា វៀងច័ន្ទន៍?"
+    assert ai_service.is_question_duplicate(diff_asean_q, "ឡាវ", asean_hist) is False, "Must allow distinct answers!"
+    logger.info("Semantic + answer deduplication check: PASSED")
+
+    # Test non-repeating shuffled subtopic deck
+    era_cat = "🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)"
+    total_era_subtopics = len(ai_service.CATEGORY_SUBTOPICS[era_cat])
+    drawn = [ai_service._pop_next_subtopic(888888888, era_cat) for _ in range(total_era_subtopics)]
+    assert len(set(drawn)) == total_era_subtopics, "Subtopic deck must yield all unique topics before repeating!"
+    logger.info(f"Shuffled non-repeating subtopic deck ({total_era_subtopics}/{total_era_subtopics} unique): PASSED")
+
     # Test quiz generation (either through Gemini or fallback) for ERA Kromka
     quiz = ai_service.generate_quiz(category="🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)", difficulty="🟡 មធ្យម")
     assert "question" in quiz, "Quiz missing 'question' key"

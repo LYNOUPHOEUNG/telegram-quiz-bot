@@ -46,7 +46,8 @@ SHEET_TABS = {
     "Fallback_Quizzes": [
         "Category", "Question", "Option_A", "Option_B",
         "Option_C", "Option_D", "Correct_Index", "Explanation"
-    ]
+    ],
+    "User_History": ["User_ID", "Recent_Questions_JSON", "Updated_At"]
 }
 
 # Default settings to seed
@@ -175,10 +176,13 @@ class DatabaseService:
         self.is_connected = False
         self.connection_error: Optional[str] = None
         
-        # High-performance in-memory cache for settings (avoids slow Google Sheets roundtrips)
+        # High-performance in-memory cache for settings & fallback bank (avoids Google Sheets 429 quota)
         self._settings_cache: Dict[str, str] = {}
         self._settings_cache_time: float = 0.0
         self._SETTINGS_TTL: float = 120.0  # 120 seconds TTL
+        self._fallback_cache: List[Dict[str, Any]] = []
+        self._fallback_cache_time: float = 0.0
+        self._FALLBACK_TTL: float = 60.0  # 60 seconds TTL
         
         # Connect & initialize
         self.connect()
@@ -598,6 +602,7 @@ class DatabaseService:
                     int(correct_index),
                     explanation.strip()
                 ])
+                self._fallback_cache_time = 0.0  # invalidate fallback cache
                 logger.info(f"Successfully saved quiz to Google Sheet: '{clean_q[:40]}...'")
                 return True
             except Exception as e:
@@ -635,6 +640,7 @@ class DatabaseService:
                 for idx, r in enumerate(records, start=2):
                     if str(r.get("Question", "")).strip() == question_text.strip():
                         ws.delete_rows(idx)
+                        self._fallback_cache_time = 0.0  # invalidate fallback cache
                         logger.info(f"Deleted fallback quiz: '{question_text[:40]}...'")
                         return True
                 return False
@@ -845,23 +851,26 @@ class DatabaseService:
         return matching if matching else quizzes
 
     def get_fallback_quizzes(self, category: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Fetch fallback quizzes, optionally filtering by category."""
+        """Fetch fallback quizzes with 60s in-memory caching to avoid Google Sheets 429 limits."""
+        default_quizzes = [
+            {
+                "Category": item[0],
+                "Question": item[1],
+                "Option_A": item[2],
+                "Option_B": item[3],
+                "Option_C": item[4],
+                "Option_D": item[5],
+                "Correct_Index": int(item[6]),
+                "Explanation": item[7]
+            }
+            for item in DEFAULT_FALLBACK_QUIZZES
+        ]
         if not self.is_connected or not self.spreadsheet:
-            # Return built-in default fallback quizzes if sheet is not connected
-            quizzes = [
-                {
-                    "Category": item[0],
-                    "Question": item[1],
-                    "Option_A": item[2],
-                    "Option_B": item[3],
-                    "Option_C": item[4],
-                    "Option_D": item[5],
-                    "Correct_Index": int(item[6]),
-                    "Explanation": item[7]
-                }
-                for item in DEFAULT_FALLBACK_QUIZZES
-            ]
-            return self._filter_quizzes_by_category(quizzes, category)
+            return self._filter_quizzes_by_category(default_quizzes, category)
+
+        now = time.time()
+        if self._fallback_cache and (now - self._fallback_cache_time) < self._FALLBACK_TTL:
+            return self._filter_quizzes_by_category(self._fallback_cache, category)
 
         with _db_lock:
             try:
@@ -880,10 +889,93 @@ class DatabaseService:
                     }
                     for r in records
                 ]
-                return self._filter_quizzes_by_category(formatted, category) if formatted else []
+                if formatted:
+                    self._fallback_cache = formatted
+                    self._fallback_cache_time = time.time()
+                    return self._filter_quizzes_by_category(formatted, category)
+                return self._filter_quizzes_by_category(default_quizzes, category)
             except Exception as e:
-                logger.error(f"Error getting fallback quizzes: {e}")
+                logger.warning(f"Error refreshing fallback quizzes (using cache/default): {e}")
+                pool = self._fallback_cache if self._fallback_cache else default_quizzes
+                return self._filter_quizzes_by_category(pool, category)
+
+    # ==========================================================
+    # PERSISTENT USER QUIZ HISTORY
+    # ==========================================================
+
+    def get_user_question_history(self, user_id: int) -> List[Dict[str, str]]:
+        """Load persisted asked-question history for a user from the User_History sheet."""
+        if not self.is_connected or not self.spreadsheet or not user_id:
+            return []
+
+        user_id_str = str(user_id).strip()
+        with _db_lock:
+            try:
+                try:
+                    ws = self.spreadsheet.worksheet("User_History")
+                except gspread.WorksheetNotFound:
+                    ws = self.spreadsheet.add_worksheet(title="User_History", rows=200, cols=5)
+                    ws.append_row(SHEET_TABS["User_History"])
+                    return []
+
+                records = ws.get_all_records()
+                for r in records:
+                    if str(r.get("User_ID", "")).strip() == user_id_str:
+                        raw_json = str(r.get("Recent_Questions_JSON", "[]")).strip()
+                        if not raw_json:
+                            return []
+                        parsed = json.loads(raw_json)
+                        if isinstance(parsed, list):
+                            return [item for item in parsed if isinstance(item, dict) and item.get("q")]
+                        return []
                 return []
+            except Exception as e:
+                logger.warning(f"Error loading User_History for {user_id}: {e}")
+                return []
+
+    def save_user_question_history(self, user_id: int, history_items: List[Dict[str, str]]) -> bool:
+        """Persist a user's recent question history (last 120 items) to Google Sheets."""
+        if not self.is_connected or not self.spreadsheet or not user_id:
+            return False
+
+        user_id_str = str(user_id).strip()
+        # Keep compact entries under Google Sheets 50k char cell limit
+        compact = [
+            {"q": str(item.get("q", ""))[:160], "a": str(item.get("a", ""))[:60]}
+            for item in history_items[-120:]
+            if item.get("q")
+        ]
+        payload = json.dumps(compact, ensure_ascii=False)
+        while len(payload) > 45000 and len(compact) > 10:
+            compact = compact[10:]
+            payload = json.dumps(compact, ensure_ascii=False)
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with _db_lock:
+            try:
+                try:
+                    ws = self.spreadsheet.worksheet("User_History")
+                except gspread.WorksheetNotFound:
+                    ws = self.spreadsheet.add_worksheet(title="User_History", rows=200, cols=5)
+                    ws.append_row(SHEET_TABS["User_History"])
+
+                col_ids = ws.col_values(1)
+                target_row = None
+                for idx, val in enumerate(col_ids, start=1):
+                    if idx == 1:
+                        continue
+                    if str(val).strip() == user_id_str:
+                        target_row = idx
+                        break
+
+                if target_row:
+                    ws.update(f"B{target_row}:C{target_row}", [[payload, now_str]])
+                else:
+                    ws.append_row([user_id_str, payload, now_str])
+                return True
+            except Exception as e:
+                logger.warning(f"Error saving User_History for {user_id}: {e}")
+                return False
 
     # ==========================================================
     # STATS HELPERS

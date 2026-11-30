@@ -15,6 +15,7 @@ __pycache__/
 credentials.json
 .env
 render_env_variables.txt
+google_credentials_only.txt
 deploy_files/
 *.key
 *.zip
