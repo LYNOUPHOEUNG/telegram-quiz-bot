@@ -124,6 +124,19 @@ def test_bot_cooldown_and_leaderboard():
     assert remaining_2 > 0, "Remaining seconds must be greater than 0"
     logger.info(f"Cooldown check: First={allowed_1}, Second={allowed_2} (Wait {remaining_2}s) -> PASSED")
 
+    # Test Auto-Next toggle & poll action keyboards
+    assert bot_service.is_user_auto_next(test_user_id) is True, "Auto-Next should default to True"
+    toggled_off = bot_service.toggle_user_auto_next(test_user_id)
+    assert toggled_off is False, "Toggle should turn Auto-Next False"
+    kb_off = bot_service.create_poll_action_keyboard("era", "medium", test_user_id, score=250)
+    assert any("បើក Auto" in btn.text for row in kb_off.keyboard for btn in row), "Paused poll keyboard must show បើក Auto"
+    assert any("250" in btn.text for row in kb_off.keyboard for btn in row), "Poll keyboard must show live score badge"
+    toggled_on = bot_service.toggle_user_auto_next(test_user_id)
+    assert toggled_on is True, "Toggle should turn Auto-Next back to True"
+    kb_on = bot_service.create_poll_action_keyboard("era", "medium", test_user_id, score=260)
+    assert any("បិទ Auto" in btn.text for row in kb_on.keyboard for btn in row), "Active poll keyboard must show បិទ Auto"
+    logger.info("Auto-Next toggle & poll keyboard checks: PASSED")
+
     # Test Leaderboard formatting in Khmer
     lb_text = bot_service.build_leaderboard_text(user_id=test_user_id)
     assert "តារាងពិន្ទុ" in lb_text, "Leaderboard header missing"

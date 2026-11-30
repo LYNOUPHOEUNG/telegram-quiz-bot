@@ -31,8 +31,21 @@ ADMIN_TELEGRAM_ID = 1259379225
 _user_cooldowns: Dict[int, float] = {}
 COOLDOWN_SECONDS = 3.0
 
-# In-memory mapping for active polls: poll_id -> correct_option_id
-_active_polls: Dict[str, int] = {}
+# Per-user Auto-Next Question preference (defaults to True for seamless continuous play)
+_user_auto_next: Dict[int, bool] = {}
+
+def is_user_auto_next(user_id: int) -> bool:
+    """Return whether Auto-Next Question is enabled for this user (default: True)."""
+    return _user_auto_next.get(user_id, True)
+
+def toggle_user_auto_next(user_id: int) -> bool:
+    """Toggle Auto-Next Question mode for this user and return the new state."""
+    new_state = not is_user_auto_next(user_id)
+    _user_auto_next[user_id] = new_state
+    return new_state
+
+# In-memory mapping for active polls: poll_id -> poll metadata dict
+_active_polls: Dict[str, Any] = {}
 _polls_lock = threading.Lock()
 
 # High-speed background pre-fetching cache: (user_id, category, difficulty) -> pre-generated quiz
@@ -164,14 +177,41 @@ def create_difficulty_keyboard(cat_key: str) -> types.InlineKeyboardMarkup:
     return markup
 
 
-def create_navigation_keyboard(cat_key: str, diff_key: str) -> types.InlineKeyboardMarkup:
-    """Create follow-up keyboard after sending a quiz with direct topic switching."""
+def create_navigation_keyboard(cat_key: str, diff_key: str, user_id: Optional[int] = None) -> types.InlineKeyboardMarkup:
+    """Create follow-up keyboard after sending a quiz with direct topic switching and Auto toggle."""
     markup = types.InlineKeyboardMarkup(row_width=2)
     btn_next = types.InlineKeyboardButton("▶️ សំណួរបន្ទាប់ (Next Question)", callback_data=f"diff:{cat_key}:{diff_key}")
+    auto_on = is_user_auto_next(user_id) if user_id else True
+    auto_label = "⏸️ បិទ Auto" if auto_on else "▶️ បើក Auto"
+    btn_auto = types.InlineKeyboardButton(auto_label, callback_data=f"toggle:auto:{cat_key}:{diff_key}")
     btn_change_topic = types.InlineKeyboardButton("🎯 ប្តូរប្រធានបទ", callback_data="btn:start_quiz")
     btn_home = types.InlineKeyboardButton("🏠 ត្រឡប់ទៅម៉ឺនុយដើម", callback_data="btn:home")
-    markup.add(btn_next)
+    markup.add(btn_next, btn_auto)
     markup.add(btn_change_topic, btn_home)
+    return markup
+
+
+def create_poll_action_keyboard(
+    cat_key: str,
+    diff_key: str,
+    user_id: int,
+    score: Optional[int] = None
+) -> types.InlineKeyboardMarkup:
+    """Create compact inline action controls directly underneath each Quiz Poll."""
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    auto_on = is_user_auto_next(user_id)
+    auto_label = "⏸️ បិទ Auto" if auto_on else "▶️ បើក Auto"
+    btn_auto = types.InlineKeyboardButton(auto_label, callback_data=f"toggle:auto:{cat_key}:{diff_key}")
+    btn_next = types.InlineKeyboardButton("▶️ សំណួរបន្ទាប់", callback_data=f"diff:{cat_key}:{diff_key}")
+    btn_change_topic = types.InlineKeyboardButton("🎯 ប្តូរប្រធានបទ", callback_data="btn:start_quiz")
+    btn_home = types.InlineKeyboardButton("🏠 ម៉ឺនុយដើម", callback_data="btn:home")
+
+    markup.add(btn_auto, btn_next)
+    if score is not None:
+        btn_score = types.InlineKeyboardButton(f"⭐ ពិន្ទុ៖ {score}", callback_data="btn:profile")
+        markup.add(btn_score, btn_change_topic, btn_home)
+    else:
+        markup.add(btn_change_topic, btn_home)
     return markup
 
 
@@ -243,6 +283,7 @@ class TelegramBotManager:
                 types.BotCommand("start", "🏠 ម៉ឺនុយដើម & ព័ត៌មានផ្ទាល់ខ្លួន"),
                 types.BotCommand("quiz", "🎯 ចាប់ផ្តើមធ្វើតេស្តសំណួរភ្លាមៗ"),
                 types.BotCommand("topics", "📂 មើលបញ្ជីប្រធានបទទាំង ៩ (រួមទាំងភូមិន្ទរដ្ឋបាល)"),
+                types.BotCommand("auto", "⚡ បើក/បិទ មុខងារបន្តសំណួរស្វ័យប្រវត្តិ (Auto Next)"),
                 types.BotCommand("rank", "🏆 តារាងពិន្ទុកំពូល Top 5"),
                 types.BotCommand("profile", "👤 ប្រវត្តិរូប និងមេដាយកិត្តិយស"),
                 types.BotCommand("help", "💡 របៀបលេង និងច្បាប់នៃការតេស្ត"),
@@ -259,11 +300,105 @@ class TelegramBotManager:
             "២. *ប្រព័ន្ធពិន្ទុ៖*\n"
             "   • ឆ្លើយត្រឹមត្រូវ៖ ទទួលបាន *+១០ ពិន្ទុ* 👏\n"
             "   • ឆ្លើយមិនត្រឹមត្រូវ៖ *+០ ពិន្ទុ* (មិនមានការដកពិន្ទុឡើយ) ❌\n"
-            "៣. *ការពន្យល់លម្អិត៖* រាល់សំណួរនីមួយៗសុទ្ធតែមានការពន្យល់មូលហេតុ និងប្រភពច្បាស់លាស់។\n"
+            "៣. *មុខងារ Auto សំណួរបន្ទាប់៖* ពេលអ្នកឆ្លើយរួច Bot នឹងបញ្ជូនសំណួរបន្ទាប់ដោយស្វ័យប្រវត្តិ (អាចចុចប៊ូតុង *⏸️ បិទ Auto* ឬវាយ `/auto` ដើម្បីបើក/បិទបាន)។\n"
             "៤. *ការប្រកួតចំណាត់ថ្នាក់៖* ពិន្ទុរបស់អ្នកនឹងត្រូវបូកបញ្ចូលស្វ័យប្រវត្តិក្នុង *តារាងពិន្ទុកំពូល Top 5*។\n"
             "──────────────────────────────\n"
             "សូមជូនពរឱ្យអ្នកទទួលបានចំណេះដឹងថ្មីៗ និងឈានទៅកាន់កំពូលតារាង! 🙏💪"
         )
+
+        def _send_quiz_poll_to_chat(
+            target_chat_id: int,
+            target_user_id: int,
+            cat_key: str,
+            diff_key: str,
+            score: Optional[int] = None
+        ):
+            """Deliver a quiz poll cleanly (using prefetch when ready) and warm up the next one."""
+            category_name = CATEGORY_MAP.get(cat_key, "🎲 សំណួរចម្រុះ")
+            difficulty_name = DIFFICULTY_MAP.get(diff_key, "🟡 មធ្យម")
+            prefetch_key = (target_user_id, category_name, difficulty_name)
+
+            prefetched_quiz = None
+            with _prefetch_lock:
+                prefetched_quiz = _prefetched_quizzes.pop(prefetch_key, None)
+
+            # If a background prefetch is already nearly finished, wait briefly instead of firing a duplicate AI call
+            if not prefetched_quiz:
+                with _prefetch_lock:
+                    in_progress = prefetch_key in _prefetch_in_progress
+                if in_progress:
+                    for _ in range(25):
+                        time.sleep(0.1)
+                        with _prefetch_lock:
+                            prefetched_quiz = _prefetched_quizzes.pop(prefetch_key, None)
+                            still_running = prefetch_key in _prefetch_in_progress
+                        if prefetched_quiz or not still_running:
+                            break
+
+            if prefetched_quiz:
+                logger.info(f"⚡ Delivering pre-fetched quiz instantly to user {target_user_id}!")
+                quiz_data = prefetched_quiz
+            else:
+                loading_msg = None
+                try:
+                    loading_msg = bot.send_message(
+                        target_chat_id,
+                        "⏳ សូមរង់ចាំបន្តិចណា ខ្ញុំកំពុងរៀបចំសំណួរពិសេសជូន... 🙏"
+                    )
+                except Exception:
+                    pass
+
+                quiz_data = ai_service.generate_quiz(category_name, difficulty_name, user_id=target_user_id)
+
+                if loading_msg:
+                    try:
+                        bot.delete_message(target_chat_id, loading_msg.message_id)
+                    except Exception as e:
+                        logger.debug(f"Could not delete loading message: {e}")
+
+            quiz_data = ai_service.sanitize_quiz_data(quiz_data)
+            action_kb = create_poll_action_keyboard(cat_key, diff_key, target_user_id, score=score)
+            try:
+                poll_msg = bot.send_poll(
+                    chat_id=target_chat_id,
+                    question=quiz_data["question"],
+                    options=quiz_data["options"],
+                    type="quiz",
+                    correct_option_id=quiz_data["correct_option_id"],
+                    explanation=quiz_data["explanation"],
+                    is_anonymous=False,
+                    reply_markup=action_kb
+                )
+
+                with _polls_lock:
+                    _active_polls[poll_msg.poll.id] = {
+                        "correct_option_id": quiz_data["correct_option_id"],
+                        "options": quiz_data["options"],
+                        "question": quiz_data["question"],
+                        "explanation": quiz_data["explanation"],
+                        "cat_key": cat_key,
+                        "diff_key": diff_key,
+                        "chat_id": target_chat_id,
+                        "auto_sent": False
+                    }
+
+                # Silently pre-generate the NEXT question while user answers this poll
+                threading.Thread(
+                    target=_prefetch_quiz_background,
+                    args=(target_user_id, category_name, difficulty_name),
+                    daemon=True
+                ).start()
+
+            except ApiTelegramException as ex:
+                logger.error(f"Telegram API Error sending poll: {ex}")
+                try:
+                    bot.send_message(
+                        target_chat_id,
+                        "សូមអភ័យទោស ប្រព័ន្ធមានបញ្ហាក្នុងការផ្ញើសំណួរមួយនេះ។ សូមសាកល្បងម្តងទៀត! 🙏",
+                        reply_markup=create_main_keyboard()
+                    )
+                except Exception:
+                    pass
 
         # ------------------------------------------------------
         # /start Command
@@ -400,6 +535,26 @@ class TelegramBotManager:
             )
 
         # ------------------------------------------------------
+        # /auto Command (Toggle Auto Next Question)
+        # ------------------------------------------------------
+        @bot.message_handler(commands=["auto"])
+        def handle_auto_command(message: types.Message):
+            new_state = toggle_user_auto_next(message.from_user.id)
+            if new_state:
+                msg_text = "⚡ *បានបើកមុខងារ Auto សំណួរបន្ទាប់!* ✅\nពេលអ្នកឆ្លើយរួច Bot នឹងផ្ញើសំណួរបន្ទាប់ជូនដោយស្វ័យប្រវត្តិ។"
+            else:
+                msg_text = "⏸️ *បានបិទមុខងារ Auto សំណួរបន្ទាប់!* 🛑\nអ្នកអាចចុចប៊ូតុង '▶️ សំណួរបន្ទាប់' ដោយខ្លួនឯង ឬវាយ `/auto` ដើម្បីបើកវិញ។"
+            bot.send_message(
+                message.chat.id,
+                msg_text,
+                reply_markup=types.InlineKeyboardMarkup().add(
+                    types.InlineKeyboardButton("🎯 ចាប់ផ្ដើមតេស្តសមត្ថភាព", callback_data="btn:start_quiz"),
+                    types.InlineKeyboardButton("🏠 ម៉ឺនុយដើម", callback_data="btn:home")
+                ),
+                parse_mode="Markdown"
+            )
+
+        # ------------------------------------------------------
         # Callback Queries Handler
         # ------------------------------------------------------
         @bot.callback_query_handler(func=lambda call: True)
@@ -408,6 +563,30 @@ class TelegramBotManager:
             chat_id = call.message.chat.id
             user_id = call.from_user.id
             message_id = call.message.message_id
+
+            # Toggle Auto Next Question directly from any Poll or feedback message
+            if data.startswith("toggle:auto:"):
+                parts = data.split(":")
+                t_cat_key = parts[2] if len(parts) > 2 else "era"
+                t_diff_key = parts[3] if len(parts) > 3 else "medium"
+                new_state = toggle_user_auto_next(user_id)
+                toast = "✅ បានបើក Auto សំណួរបន្ទាប់!" if new_state else "⏸️ បានបិទ Auto សំណួរបន្ទាប់!"
+                bot.answer_callback_query(call.id, toast)
+                try:
+                    is_poll_msg = bool(getattr(call.message, "poll", None))
+                    updated_kb = (
+                        create_poll_action_keyboard(t_cat_key, t_diff_key, user_id)
+                        if is_poll_msg
+                        else create_navigation_keyboard(t_cat_key, t_diff_key, user_id)
+                    )
+                    bot.edit_message_reply_markup(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        reply_markup=updated_kb
+                    )
+                except Exception as e:
+                    logger.debug(f"Could not update toggle keyboard markup: {e}")
+                return
 
             # Cooldown check for requesting quiz
             if data.startswith("diff:"):
@@ -590,74 +769,7 @@ class TelegramBotManager:
                 parts = data.split(":")
                 cat_key = parts[1]
                 diff_key = parts[2]
-                category_name = CATEGORY_MAP.get(cat_key, "🎲 ចម្រុះ")
-                difficulty_name = DIFFICULTY_MAP.get(diff_key, "🟡 មធ្យម")
-
-                # Check if an upcoming quiz was already pre-fetched in background
-                prefetch_key = (user_id, category_name, difficulty_name)
-                prefetched_quiz = None
-                with _prefetch_lock:
-                    prefetched_quiz = _prefetched_quizzes.pop(prefetch_key, None)
-
-                if prefetched_quiz:
-                    # Near-zero latency: Quiz is already waiting in memory!
-                    logger.info(f"⚡ Delivering pre-fetched quiz instantly to user {user_id}!")
-                    quiz_data = prefetched_quiz
-                else:
-                    # Step 1: Send loading message
-                    loading_msg = bot.send_message(
-                        chat_id,
-                        "⏳ សូមរង់ចាំបន្តិចណា ខ្ញុំកំពុងរៀបចំសំណួរពិសេសជូន... 🙏"
-                    )
-
-                    # Step 2: Generate Quiz using AI Service
-                    quiz_data = ai_service.generate_quiz(category_name, difficulty_name, user_id=user_id)
-
-                    # Step 3: Delete loading message
-                    try:
-                        bot.delete_message(chat_id, loading_msg.message_id)
-                    except Exception as e:
-                        logger.debug(f"Could not delete loading message: {e}")
-
-                # Step 4: Ensure 100% Khmer purity and Send Quiz Poll
-                quiz_data = ai_service.sanitize_quiz_data(quiz_data)
-                try:
-                    poll_msg = bot.send_poll(
-                        chat_id=chat_id,
-                        question=quiz_data["question"],
-                        options=quiz_data["options"],
-                        type="quiz",
-                        correct_option_id=quiz_data["correct_option_id"],
-                        explanation=quiz_data["explanation"],
-                        is_anonymous=False
-                    )
-
-                    # Store full quiz info in memory for accurate answer evaluation and explanation
-                    with _polls_lock:
-                        _active_polls[poll_msg.poll.id] = {
-                            "correct_option_id": quiz_data["correct_option_id"],
-                            "options": quiz_data["options"],
-                            "question": quiz_data["question"],
-                            "explanation": quiz_data["explanation"],
-                            "cat_key": cat_key,
-                            "diff_key": diff_key,
-                            "chat_id": chat_id
-                        }
-
-                    # Silently pre-generate the NEXT question while user is answering this poll!
-                    threading.Thread(
-                        target=_prefetch_quiz_background,
-                        args=(user_id, category_name, difficulty_name),
-                        daemon=True
-                    ).start()
-
-                except ApiTelegramException as ex:
-                    logger.error(f"Telegram API Error sending poll: {ex}")
-                    bot.send_message(
-                        chat_id,
-                        "សូមអភ័យទោស ប្រព័ន្ធមានបញ្ហាក្នុងការផ្ញើសំណួរមួយនេះ។ សូមសាកល្បងម្តងទៀត! 🙏",
-                        reply_markup=create_main_keyboard()
-                    )
+                _send_quiz_poll_to_chat(chat_id, user_id, cat_key, diff_key)
 
         # ------------------------------------------------------
         # Topic Request Next Step Handler
@@ -696,68 +808,102 @@ class TelegramBotManager:
 
             chosen_option = chosen_options[0]
 
+            # Support both integer and dict stored in _active_polls
+            should_auto_send = False
+            auto_enabled = is_user_auto_next(user.id)
             with _polls_lock:
                 poll_info = _active_polls.get(poll_id)
-
-            if not poll_info:
-                return
-
-            # Support both integer and dict stored in _active_polls
-            if isinstance(poll_info, dict):
-                correct_option_id = poll_info.get("correct_option_id", 0)
-                options = poll_info.get("options", [])
-                explanation = poll_info.get("explanation", "")
-                cat_key = poll_info.get("cat_key", "general")
-                diff_key = poll_info.get("diff_key", "medium")
-                chat_id = poll_info.get("chat_id", user.id)
-            else:
-                correct_option_id = poll_info
-                options = []
-                explanation = ""
-                cat_key = "general"
-                diff_key = "medium"
-                chat_id = user.id
+                if not poll_info:
+                    return
+                if isinstance(poll_info, dict):
+                    correct_option_id = poll_info.get("correct_option_id", 0)
+                    options = poll_info.get("options", [])
+                    explanation = poll_info.get("explanation", "")
+                    cat_key = poll_info.get("cat_key", "general")
+                    diff_key = poll_info.get("diff_key", "medium")
+                    chat_id = poll_info.get("chat_id", user.id)
+                    if auto_enabled and not poll_info.get("auto_sent", False):
+                        poll_info["auto_sent"] = True
+                        should_auto_send = True
+                else:
+                    correct_option_id = poll_info
+                    options = []
+                    explanation = ""
+                    cat_key = "general"
+                    diff_key = "medium"
+                    chat_id = user.id
+                    should_auto_send = auto_enabled
 
             is_correct = (chosen_option == correct_option_id)
             new_played, new_score = db.update_user_score(user.id, is_correct)
             logger.info(
                 f"User {user.id} ({user.first_name}) answered poll {poll_id}: "
-                f"Correct={is_correct} | TotalPlayed={new_played} | Score={new_score}"
+                f"Correct={is_correct} | TotalPlayed={new_played} | Score={new_score} | AutoNext={should_auto_send}"
             )
 
             # Reset anti-spam cooldown since user took time to answer the poll
             _user_cooldowns[user.id] = 0.0
 
-            # Start pre-fetching next question in the background while user reads result
-            cat_name = CATEGORY_MAP.get(cat_key, "🎲 ចម្រុះ")
+            target_chat_id = chat_id if chat_id else user.id
+            cat_name = CATEGORY_MAP.get(cat_key, "🎲 សំណួរចម្រុះ")
             diff_name = DIFFICULTY_MAP.get(diff_key, "🟡 មធ្យម")
-            threading.Thread(
-                target=_prefetch_quiz_background,
-                args=(user.id, cat_name, diff_name),
-                daemon=True
-            ).start()
 
-            # Retrieve text of the correct option and sanitize for 100% Khmer purity
+            # If Auto-Next is OFF, warm up the next question in background
+            if not should_auto_send:
+                threading.Thread(
+                    target=_prefetch_quiz_background,
+                    args=(user.id, cat_name, diff_name),
+                    daemon=True
+                ).start()
+
+            if is_correct:
+                # When User answers CORRECTLY: DO NOT repeat the answer or explanation box!
+                if should_auto_send:
+                    _send_quiz_poll_to_chat(target_chat_id, user.id, cat_key, diff_key, score=new_score)
+                    return
+
+                # Manual mode (Auto-Next OFF): compact 1-line score confirmation + next button
+                nav_keyboard = create_navigation_keyboard(cat_key, diff_key, user.id)
+                feedback_msg = (
+                    f"🎉 *ត្រឹមត្រូវ! (+១០ ពិន្ទុ)* 👏  |  ⭐ ពិន្ទុសរុប៖ *{new_score}* ពិន្ទុ\n"
+                    f"👉 *ចុចប៊ូតុងខាងក្រោមដើម្បីបន្ត ឬបើក Auto៖*"
+                )
+                try:
+                    bot.send_message(target_chat_id, feedback_msg, reply_markup=nav_keyboard, parse_mode="Markdown")
+                except Exception:
+                    try:
+                        bot.send_message(user.id, feedback_msg, reply_markup=nav_keyboard, parse_mode="Markdown")
+                    except Exception as e:
+                        logger.debug(f"Could not send compact feedback to {user.id}: {e}")
+                return
+
+            # When User answers WRONG: briefly reveal the correct answer & explanation so they learn
             raw_correct_text = options[correct_option_id] if options and correct_option_id < len(options) else "ជម្រើសត្រឹមត្រូវ"
             correct_text = ai_service.sanitize_khmer_text(raw_correct_text)
             sanitized_exp = ai_service.sanitize_khmer_text(explanation)
             explanation_text = f"\n💡 *ការពន្យល់៖* {sanitized_exp}" if sanitized_exp else ""
 
-            # Prepare respectful feedback message with direct navigation
-            nav_keyboard = create_navigation_keyboard(cat_key, diff_key)
-
-            if is_correct:
+            if should_auto_send:
                 feedback_msg = (
-                    f"🎉 *អបអរសាទរ! ចម្លើយរបស់អ្នកពិតជាត្រឹមត្រូវ!* (+១០ ពិន្ទុ) 👏\n"
+                    f"❌ *ចម្លើយមិនទាន់ត្រឹមត្រូវទេ!* (+០ ពិន្ទុ)\n"
                     f"──────────────────────────────\n"
-                    f"✅ *ចម្លើយត្រូវ៖* *{correct_text}*"
+                    f"✅ *ចម្លើយដែលត្រឹមត្រូវគឺ៖* *{correct_text}*"
                     f"{explanation_text}\n"
                     f"──────────────────────────────\n"
-                    f"⭐ ពិន្ទុសរុបរបស់អ្នកពេលនេះគឺ៖ *{new_score}* ពិន្ទុ\n\n"
-                    f"👉 *សូមចុចប៊ូតុងខាងក្រោមដើម្បីបន្ត ឬប្តូរប្រធានបទ៖*"
+                    f"⭐ ពិន្ទុសរុប៖ *{new_score}* ពិន្ទុ  |  ⏳ _កំពុងបន្តទៅសំណួរបន្ទាប់..._"
                 )
+                try:
+                    bot.send_message(target_chat_id, feedback_msg, parse_mode="Markdown")
+                except Exception:
+                    try:
+                        bot.send_message(user.id, feedback_msg, parse_mode="Markdown")
+                    except Exception as e:
+                        logger.debug(f"Could not send wrong-answer feedback to {user.id}: {e}")
+
+                time.sleep(1.5)
+                _send_quiz_poll_to_chat(target_chat_id, user.id, cat_key, diff_key, score=new_score)
             else:
-                # When wrong, clearly reveal the correct answer and allow moving on without forcing to repeat
+                nav_keyboard = create_navigation_keyboard(cat_key, diff_key, user.id)
                 feedback_msg = (
                     f"❌ *ចម្លើយមិនទាន់ត្រឹមត្រូវទេ!* (+០ ពិន្ទុ)\n"
                     f"──────────────────────────────\n"
@@ -767,26 +913,13 @@ class TelegramBotManager:
                     f"⭐ ពិន្ទុសរុបរបស់អ្នកពេលនេះគឺ៖ *{new_score}* ពិន្ទុ\n\n"
                     f"👉 *សូមចុចប៊ូតុងខាងក្រោមដើម្បីបន្ត ឬប្តូរប្រធានបទ៖*"
                 )
-
-            # Send feedback message with next question / home buttons
-            target_chat_id = chat_id if chat_id else user.id
-            try:
-                bot.send_message(
-                    target_chat_id,
-                    feedback_msg,
-                    reply_markup=nav_keyboard,
-                    parse_mode="Markdown"
-                )
-            except Exception:
                 try:
-                    bot.send_message(
-                        user.id,
-                        feedback_msg,
-                        reply_markup=nav_keyboard,
-                        parse_mode="Markdown"
-                    )
-                except Exception as e:
-                    logger.debug(f"Could not send answer feedback to {user.id}: {e}")
+                    bot.send_message(target_chat_id, feedback_msg, reply_markup=nav_keyboard, parse_mode="Markdown")
+                except Exception:
+                    try:
+                        bot.send_message(user.id, feedback_msg, reply_markup=nav_keyboard, parse_mode="Markdown")
+                    except Exception as e:
+                        logger.debug(f"Could not send answer feedback to {user.id}: {e}")
 
     def start(self) -> Tuple[bool, str]:
         """Start the Telegram Bot in a background thread."""
