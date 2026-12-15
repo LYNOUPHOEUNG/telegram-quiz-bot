@@ -210,6 +210,68 @@ DIFFICULTY_MAP = {
     "hard": "🔴 ពិបាក"
 }
 
+DIFFICULTY_POINTS = {
+    "easy": 10,
+    "medium": 15,
+    "hard": 20,
+    "review": 10
+}
+
+
+def get_points_for_difficulty(diff_key: str) -> int:
+    """Return points awarded for a correct answer by difficulty tier."""
+    return DIFFICULTY_POINTS.get(str(diff_key or "medium").lower(), 10)
+
+
+# Active per-user Mock Exam sessions: user_id -> session state dict
+_active_mock_sessions: Dict[int, Dict[str, Any]] = {}
+_mock_lock = threading.Lock()
+
+
+def build_mock_exam_summary(session: Dict[str, Any], bonus_points: int = 0) -> str:
+    """Format an official-exam style pass/fail scorecard and wrong-answer recap."""
+    total = max(1, int(session.get("total", 10)))
+    correct = int(session.get("correct", 0))
+    pct = round((correct / total) * 100.0, 1)
+    elapsed_sec = max(1, int(time.time() - float(session.get("start_time", time.time()))))
+    mins, secs = divmod(elapsed_sec, 60)
+    cat_name = escape_markdown(CATEGORY_MAP.get(session.get("cat_key", "era"), "🎲 សំណួរចម្រុះ"))
+
+    if pct >= 85.0:
+        grade = "🏆 និទ្ទេស A — ល្អប្រសើរ (ជាប់ជាស្ថាពរ!)"
+    elif pct >= 70.0:
+        grade = "🥈 និទ្ទេស B — ល្អ (ជាប់ស្ដង់ដារប្រឡង!)"
+    elif pct >= 50.0:
+        grade = "✅ និទ្ទេស C — ជាប់មធ្យម"
+    else:
+        grade = "📚 មិនទាន់ជាប់ — សូមរំលឹកចំណុចខុសបន្ថែម!"
+
+    bonus_line = f"🎁 ពិន្ទុលើកទឹកចិត្ត (Pass Bonus): *+{bonus_points} ពិន្ទុ*\n" if bonus_points > 0 else ""
+    text = (
+        f"📋 *លទ្ធផលប្រឡងសាកល្បង (Mock Exam Report)*\n"
+        f"──────────────────────────────\n"
+        f"📂 វិញ្ញាសា៖ *{cat_name}*\n"
+        f"🎯 ឆ្លើយត្រូវ៖ *{correct} / {total}* (*{pct}%*)\n"
+        f"🏅 វាយតម្លៃ៖ *{grade}*\n"
+        f"⏱️ រយៈពេល៖ *{mins} នាទី {secs} វិនាទី*\n"
+        f"{bonus_line}"
+    )
+
+    wrong_items = session.get("wrong_items", [])
+    if wrong_items:
+        text += "──────────────────────────────\n"
+        text += f"📌 *សង្ខេបចំណុចដែលឆ្លើយខុស ({len(wrong_items)} សំណួរ — បានរក្សាទុកក្នុងបញ្ជីរំលឹក)៖*\n"
+        for idx, item in enumerate(wrong_items[:5], start=1):
+            q_short = escape_markdown(str(item.get("question", ""))[:75])
+            ans_short = escape_markdown(str(item.get("correct_answer", ""))[:65])
+            text += f"{idx}. {q_short}...\n   ✅ ចម្លើយត្រូវ៖ *{ans_short}*\n"
+        if len(wrong_items) > 5:
+            text += f"_(និង {len(wrong_items) - 5} សំណួរទៀតក្នុងប៊ូតុង '🔁 រំលឹកសំណួរធ្លាប់ខុស')_\n"
+    else:
+        text += "──────────────────────────────\n🌟 *អស្ចារ្យណាស់! អ្នកឆ្លើយត្រូវ ១០០% គ្មានកំហុសសូម្បី ១ សំណួរ!* 🎉\n"
+
+    return text
+
 
 def check_and_set_cooldown(user_id: int) -> Tuple[bool, int]:
     """
@@ -236,33 +298,37 @@ def create_main_menu_keyboard() -> types.InlineKeyboardMarkup:
     """Create the culturally localized Khmer main home keyboard."""
     markup = types.InlineKeyboardMarkup(row_width=2)
     btn_start = types.InlineKeyboardButton("🎯 ចាប់ផ្ដើមតេស្តសមត្ថភាព", callback_data="btn:start_quiz")
+    btn_mock = types.InlineKeyboardButton("📝 ប្រឡងសាកល្បង (Mock Exam)", callback_data="btn:mock_exam")
+    btn_review = types.InlineKeyboardButton("🔁 រំលឹកសំណួរធ្លាប់ខុស", callback_data="btn:review_mistakes")
     btn_rank = types.InlineKeyboardButton("🏆 តារាងពិន្ទុកំពូល", callback_data="btn:rank")
     btn_prof = types.InlineKeyboardButton("👤 ប្រវត្តិរូប & មេដាយ", callback_data="btn:profile")
     btn_help = types.InlineKeyboardButton("💡 របៀបលេង", callback_data="btn:help")
     btn_req = types.InlineKeyboardButton("🙏 ស្នើសុំប្រធានបទថ្មី", callback_data="btn:request")
 
     markup.add(btn_start)
+    markup.add(btn_mock)
+    markup.add(btn_review)
     markup.add(btn_rank, btn_prof)
     markup.add(btn_help, btn_req)
     return markup
 
 
-def create_category_keyboard() -> types.InlineKeyboardMarkup:
+def create_category_keyboard(prefix: str = "cat") -> types.InlineKeyboardMarkup:
     """Create category selection keyboard with 9 rich Khmer categories including ERA Kromka."""
     markup = types.InlineKeyboardMarkup(row_width=2)
-    btn_era = types.InlineKeyboardButton("🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)", callback_data="cat:era")
-    btn_hist = types.InlineKeyboardButton("🗿 ប្រវត្តិសាស្ត្រខ្មែរ", callback_data="cat:history")
-    btn_law = types.InlineKeyboardButton("⚖️ ច្បាប់ & រដ្ឋបាល", callback_data="cat:law")
-    
-    btn_geo = types.InlineKeyboardButton("🏛️ ភូមិវិទ្យាកម្ពុជា", callback_data="cat:geography")
-    btn_lit = types.InlineKeyboardButton("📖 អក្សរសាស្ត្រ & វប្បធម៌", callback_data="cat:literature")
-    
-    btn_tech = types.InlineKeyboardButton("💻 វិទ្យាសាស្ត្រ & AI", callback_data="cat:technology")
-    btn_asean = types.InlineKeyboardButton("🌏 អាស៊ាន & ពិភពលោក", callback_data="cat:asean")
-    
-    btn_gen = types.InlineKeyboardButton("📚 ចំណេះដឹងទូទៅ", callback_data="cat:general")
-    btn_rand = types.InlineKeyboardButton("🎲 សំណួរចម្រុះ", callback_data="cat:random")
-    
+    btn_era = types.InlineKeyboardButton("🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)", callback_data=f"{prefix}:era")
+    btn_hist = types.InlineKeyboardButton("🗿 ប្រវត្តិសាស្ត្រខ្មែរ", callback_data=f"{prefix}:history")
+    btn_law = types.InlineKeyboardButton("⚖️ ច្បាប់ & រដ្ឋបាល", callback_data=f"{prefix}:law")
+
+    btn_geo = types.InlineKeyboardButton("🏛️ ភូមិវិទ្យាកម្ពុជា", callback_data=f"{prefix}:geography")
+    btn_lit = types.InlineKeyboardButton("📖 អក្សរសាស្ត្រ & វប្បធម៌", callback_data=f"{prefix}:literature")
+
+    btn_tech = types.InlineKeyboardButton("💻 វិទ្យាសាស្ត្រ & AI", callback_data=f"{prefix}:technology")
+    btn_asean = types.InlineKeyboardButton("🌏 អាស៊ាន & ពិភពលោក", callback_data=f"{prefix}:asean")
+
+    btn_gen = types.InlineKeyboardButton("📚 ចំណេះដឹងទូទៅ", callback_data=f"{prefix}:general")
+    btn_rand = types.InlineKeyboardButton("🎲 សំណួរចម្រុះ", callback_data=f"{prefix}:random")
+
     btn_back = types.InlineKeyboardButton("🏠 ត្រឡប់ទៅម៉ឺនុយដើម", callback_data="btn:home")
 
     markup.add(btn_era)
@@ -274,16 +340,36 @@ def create_category_keyboard() -> types.InlineKeyboardMarkup:
     return markup
 
 
+def create_mock_length_keyboard(cat_key: str) -> types.InlineKeyboardMarkup:
+    """Create Mock Exam question count & rigor selection keyboard."""
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(types.InlineKeyboardButton("⚡ ៥ សំណួរ — តេស្តរហ័ស (🟡 មធ្យម | +15/សំណួរ)", callback_data=f"mockstart:{cat_key}:medium:5"))
+    markup.add(types.InlineKeyboardButton("📝 ១០ សំណួរ — ប្រឡងស្ដង់ដារ (🟡 មធ្យម | Bonus +20)", callback_data=f"mockstart:{cat_key}:medium:10"))
+    markup.add(types.InlineKeyboardButton("🏆 ២០ សំណួរ — ប្រឡងពិតកម្រិតខ្ពស់ (🔴 ពិបាក | Bonus +30)", callback_data=f"mockstart:{cat_key}:hard:20"))
+    markup.add(types.InlineKeyboardButton("🏠 ត្រឡប់ទៅម៉ឺនុយដើម", callback_data="btn:home"))
+    return markup
+
+
+def create_mock_poll_keyboard(current_num: int, total_num: int) -> types.InlineKeyboardMarkup:
+    """Create compact inline progress & cancel controls beneath a Mock Exam poll."""
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton(f"📝 សំណួរ {current_num}/{total_num}", callback_data="btn:mock_noop"),
+        types.InlineKeyboardButton("❌ បញ្ឈប់ប្រឡង", callback_data="btn:cancel_mock")
+    )
+    return markup
+
+
 # Backward compatibility alias
 create_main_keyboard = create_main_menu_keyboard
 
 
 def create_difficulty_keyboard(cat_key: str) -> types.InlineKeyboardMarkup:
-    """Create difficulty selection keyboard for the chosen category."""
+    """Create difficulty selection keyboard showing tiered points per level."""
     markup = types.InlineKeyboardMarkup(row_width=3)
-    btn_easy = types.InlineKeyboardButton("🟢 ងាយ", callback_data=f"diff:{cat_key}:easy")
-    btn_med = types.InlineKeyboardButton("🟡 មធ្យម", callback_data=f"diff:{cat_key}:medium")
-    btn_hard = types.InlineKeyboardButton("🔴 ពិបាក", callback_data=f"diff:{cat_key}:hard")
+    btn_easy = types.InlineKeyboardButton("🟢 ងាយ (+១០)", callback_data=f"diff:{cat_key}:easy")
+    btn_med = types.InlineKeyboardButton("🟡 មធ្យម (+១៥)", callback_data=f"diff:{cat_key}:medium")
+    btn_hard = types.InlineKeyboardButton("🔴 ពិបាក (+២០)", callback_data=f"diff:{cat_key}:hard")
     btn_back = types.InlineKeyboardButton("🏠 ត្រឡប់ទៅម៉ឺនុយដើម", callback_data="btn:home")
 
     markup.add(btn_easy, btn_med, btn_hard)
@@ -397,10 +483,12 @@ class TelegramBotManager:
             bot.set_my_commands([
                 types.BotCommand("start", "🏠 ម៉ឺនុយដើម & ព័ត៌មានផ្ទាល់ខ្លួន"),
                 types.BotCommand("quiz", "🎯 ចាប់ផ្តើមធ្វើតេស្តសំណួរភ្លាមៗ"),
+                types.BotCommand("mock", "📝 ប្រឡងសាកល្បងស្ដង់ដារ (៥/១០/២០ សំណួរ)"),
+                types.BotCommand("review", "🔁 រំលឹកសំណួរធ្លាប់ឆ្លើយខុសឡើងវិញ"),
                 types.BotCommand("topics", "📂 មើលបញ្ជីប្រធានបទទាំង ៩ (រួមទាំងភូមិន្ទរដ្ឋបាល)"),
                 types.BotCommand("auto", "⚡ បើក/បិទ មុខងារបន្តសំណួរស្វ័យប្រវត្តិ (Auto Next)"),
                 types.BotCommand("rank", "🏆 តារាងពិន្ទុកំពូល Top 5"),
-                types.BotCommand("profile", "👤 ប្រវត្តិរូប និងមេដាយកិត្តិយស"),
+                types.BotCommand("profile", "👤 ប្រវត្តិរូប, Streak និងមេដាយកិត្តិយស"),
                 types.BotCommand("help", "💡 របៀបលេង និងច្បាប់នៃការតេស្ត"),
             ])
         except Exception as e:
@@ -411,14 +499,15 @@ class TelegramBotManager:
         help_text_shared = (
             "💡 *របៀបលេង និងច្បាប់នៃការតេស្តសមត្ថភាព (Rules & Guide)*\n"
             "──────────────────────────────\n"
-            "១. *ការជ្រើសរើសវិញ្ញាសា៖* មាន ៩ ប្រធានបទសំខាន់ៗ (រួមទាំងវិញ្ញាសា *🎓 ត្រៀមមន្ត្រីក្រមការ ភូមិន្ទរដ្ឋបាល*) ជាមួយ ៣ កម្រិត (🟢 ងាយ, 🟡 មធ្យម, 🔴 ពិបាក)។\n"
-            "២. *ប្រព័ន្ធពិន្ទុ៖*\n"
-            "   • ឆ្លើយត្រឹមត្រូវ៖ ទទួលបាន *+១០ ពិន្ទុ* 👏\n"
-            "   • ឆ្លើយមិនត្រឹមត្រូវ៖ *+០ ពិន្ទុ* (មិនមានការដកពិន្ទុឡើយ) ❌\n"
-            "៣. *មុខងារ Auto សំណួរបន្ទាប់៖* ពេលអ្នកឆ្លើយរួច Bot នឹងបញ្ជូនសំណួរបន្ទាប់ដោយស្វ័យប្រវត្តិ (អាចចុចប៊ូតុង *⏸️ បិទ Auto* ឬវាយ `/auto` ដើម្បីបើក/បិទបាន)។\n"
-            "៤. *ការប្រកួតចំណាត់ថ្នាក់៖* ពិន្ទុរបស់អ្នកនឹងត្រូវបូកបញ្ចូលស្វ័យប្រវត្តិក្នុង *តារាងពិន្ទុកំពូល Top 5*។\n"
+            "១. *វិញ្ញាសាស្ដង់ដារប្រឡង៖* មាន ៩ ប្រធានបទសំខាន់ៗ (រួមទាំង *🎓 ត្រៀមមន្ត្រីក្រមការ ភូមិន្ទរដ្ឋបាល*) ជាមួយ ៣ កម្រិត។\n"
+            "២. *ប្រព័ន្ធពិន្ទុតាមកម្រិត & Streak៖*\n"
+            "   • 🟢 ងាយ៖ *+១០ ពិន្ទុ*  |  🟡 មធ្យម៖ *+១៥ ពិន្ទុ*  |  🔴 ពិបាក៖ *+២០ ពិន្ទុ*\n"
+            "   • ឆ្លើយខុស៖ *+០ ពិន្ទុ* (រក្សាទុកក្នុងបញ្ជីរំលឹក `/review` ស្វ័យប្រវត្តិ)\n"
+            "   • 🔥 លេងជាប់គ្នារាល់ថ្ងៃដើម្បីបង្កើន *Daily Streak* របស់អ្នក!\n"
+            "៣. *ប្រឡងសាកល្បង (`/mock`)៖* ជ្រើស ៥, ១០ ឬ ២០ សំណួរ ដើម្បីទទួលបានតារាងលទ្ធផលជាប់/ធ្លាក់ និងពិន្ទុ Bonus បន្ថែម (+១០ ដល់ +៣០)។\n"
+            "៤. *មុខងារ Auto សំណួរបន្ទាប់៖* ឆ្លើយរួច Bot ផ្ញើសំណួរថ្មីស្វ័យប្រវត្តិ (បើក/បិទតាម `/auto` ឬប៊ូតុងក្រោម Poll)។\n"
             "──────────────────────────────\n"
-            "សូមជូនពរឱ្យអ្នកទទួលបានចំណេះដឹងថ្មីៗ និងឈានទៅកាន់កំពូលតារាង! 🙏💪"
+            "សូមជូនពរឱ្យអ្នកទទួលបានចំណេះដឹងថ្មីៗ និងប្រឡងជាប់ជាស្ថាពរ! 🙏💪"
         )
 
         def _send_quiz_poll_to_chat(
@@ -426,9 +515,10 @@ class TelegramBotManager:
             target_user_id: int,
             cat_key: str,
             diff_key: str,
-            score: Optional[int] = None
+            score: Optional[int] = None,
+            mock_progress: Optional[Tuple[int, int]] = None
         ):
-            """Deliver a quiz poll cleanly (using prefetch when ready) and warm up the next one."""
+            """Deliver a quiz poll cleanly (normal or Mock Exam mode) and warm up the next one."""
             category_name = CATEGORY_MAP.get(cat_key, "🎲 សំណួរចម្រុះ")
             difficulty_name = DIFFICULTY_MAP.get(diff_key, "🟡 មធ្យម")
             _record_user_quiz_pref(target_user_id, cat_key, diff_key)
@@ -459,7 +549,7 @@ class TelegramBotManager:
                 try:
                     loading_msg = bot.send_message(
                         target_chat_id,
-                        "⏳ សូមរង់ចាំបន្តិចណា ខ្ញុំកំពុងរៀបចំសំណួរពិសេសជូន... 🙏"
+                        "⏳ សូមរង់ចាំបន្តិចណា ខ្ញុំកំពុងរៀបចំសំណួរស្ដង់ដារប្រឡងជូន... 🙏"
                     )
                 except Exception:
                     pass
@@ -473,11 +563,19 @@ class TelegramBotManager:
                         logger.debug(f"Could not delete loading message: {e}")
 
             quiz_data = ai_service.sanitize_quiz_data(quiz_data)
-            action_kb = create_poll_action_keyboard(cat_key, diff_key, target_user_id, score=score)
+            display_question = quiz_data["question"]
+            if mock_progress:
+                cur_n, tot_n = mock_progress
+                prefix = f"📝 [{cur_n}/{tot_n}] "
+                display_question = (prefix + display_question)[:295]
+                action_kb = create_mock_poll_keyboard(cur_n, tot_n)
+            else:
+                action_kb = create_poll_action_keyboard(cat_key, diff_key, target_user_id, score=score)
+
             try:
                 poll_msg = bot.send_poll(
                     chat_id=target_chat_id,
-                    question=quiz_data["question"],
+                    question=display_question,
                     options=quiz_data["options"],
                     type="quiz",
                     correct_option_id=quiz_data["correct_option_id"],
@@ -496,16 +594,21 @@ class TelegramBotManager:
                         "cat_key": cat_key,
                         "diff_key": diff_key,
                         "chat_id": target_chat_id,
+                        "mode": "mock" if mock_progress else "normal",
                         "auto_sent": False
                     }
                 )
 
                 # Silently pre-generate the NEXT question while user answers this poll
-                threading.Thread(
-                    target=_prefetch_quiz_background,
-                    args=(target_user_id, category_name, difficulty_name),
-                    daemon=True
-                ).start()
+                need_prefetch = True
+                if mock_progress and mock_progress[0] >= mock_progress[1]:
+                    need_prefetch = False
+                if need_prefetch:
+                    threading.Thread(
+                        target=_prefetch_quiz_background,
+                        args=(target_user_id, category_name, difficulty_name),
+                        daemon=True
+                    ).start()
 
             except ApiTelegramException as ex:
                 logger.error(f"Telegram API Error sending poll: {ex}")
@@ -517,6 +620,65 @@ class TelegramBotManager:
                     )
                 except Exception:
                     pass
+
+        def _send_review_mistake_poll(target_chat_id: int, target_user_id: int):
+            """Send the user's next saved wrong-answer quiz as an interactive review poll."""
+            mistakes = db.get_user_mistakes(target_user_id)
+            if not mistakes:
+                _safe_send_message(
+                    bot,
+                    target_chat_id,
+                    "🎉 *អបអរសាទរ! អ្នកមិនមានសំណួរធ្លាប់ឆ្លើយខុសនៅសល់សម្រាប់រំលឹកឡើយ!* 👏\n"
+                    "សូមសាកល្បងធ្វើតេស្តថ្មី ឬចូលប្រឡងសាកល្បងដើម្បីពង្រឹងសមត្ថភាពបន្ត៖",
+                    reply_markup=types.InlineKeyboardMarkup(row_width=1).add(
+                        types.InlineKeyboardButton("📝 ប្រឡងសាកល្បង (Mock Exam)", callback_data="btn:mock_exam"),
+                        types.InlineKeyboardButton("🎯 ចាប់ផ្ដើមតេស្តសមត្ថភាព", callback_data="btn:start_quiz"),
+                        types.InlineKeyboardButton("🏠 ត្រឡប់ទៅម៉ឺនុយដើម", callback_data="btn:home")
+                    ),
+                    parse_mode="Markdown"
+                )
+                return
+
+            raw_quiz = dict(mistakes[0])
+            shuffled = ai_service.shuffle_quiz_options(ai_service.sanitize_quiz_data(raw_quiz))
+            prefix = f"🔁 [រំលឹក • សល់ {len(mistakes)}] "
+            display_q = (prefix + shuffled["question"])[:295]
+            review_kb = types.InlineKeyboardMarkup(row_width=2).add(
+                types.InlineKeyboardButton("⏭️ សំណួរខុសបន្ទាប់", callback_data="btn:review_mistakes"),
+                types.InlineKeyboardButton("🏠 ម៉ឺនុយដើម", callback_data="btn:home")
+            )
+            try:
+                poll_msg = bot.send_poll(
+                    chat_id=target_chat_id,
+                    question=display_q,
+                    options=shuffled["options"],
+                    type="quiz",
+                    correct_option_id=shuffled["correct_option_id"],
+                    explanation=shuffled["explanation"],
+                    is_anonymous=False,
+                    reply_markup=review_kb
+                )
+                _register_active_poll(
+                    poll_msg.poll.id,
+                    {
+                        "correct_option_id": shuffled["correct_option_id"],
+                        "options": shuffled["options"],
+                        "question": raw_quiz["question"],
+                        "explanation": shuffled["explanation"],
+                        "cat_key": REVERSE_CATEGORY_MAP.get(raw_quiz.get("category", ""), "era"),
+                        "diff_key": "review",
+                        "chat_id": target_chat_id,
+                        "mode": "review",
+                        "auto_sent": False
+                    }
+                )
+            except ApiTelegramException as ex:
+                logger.error(f"Telegram API Error sending review poll: {ex}")
+                bot.send_message(
+                    target_chat_id,
+                    "សូមអភ័យទោស មិនអាចផ្ញើសំណួររំលឹកបានទេ។ សូមសាកល្បងម្តងទៀត! 🙏",
+                    reply_markup=create_main_keyboard()
+                )
 
         # ------------------------------------------------------
         # /start Command
@@ -531,18 +693,21 @@ class TelegramBotManager:
             db.register_user(user.id, username, full_name)
             safe_full_name = escape_markdown(full_name)
 
-            rank, played, score = db.get_user_rank_and_stats(user.id)
-            rank_display = f"លេខ {rank}" if rank else "មិនទាន់មាន"
+            prof = db.get_user_profile(user.id)
+            rank_display = f"លេខ {prof['rank']}" if prof["rank"] else "មិនទាន់មាន"
+            streak_days = prof.get("streak_days", 0)
+            mistakes_cnt = len(db.get_user_mistakes(user.id))
 
             welcome_msg = (
                 f"សួស្ដីបាទ/ចាស *{safe_full_name}* 🙏🇰🇭\n"
                 f"សូមស្វាគមន៍មកកាន់ *ប្រព័ន្ធតេស្តសមត្ថភាព និងត្រៀមប្រឡងមន្ត្រីរាជការ*! ✨\n"
                 f"──────────────────────────────\n"
                 f"👤 *ព័ត៌មានផ្ទាល់ខ្លួនរបស់អ្នក៖*\n"
-                f"⭐ ពិន្ទុសរុប៖ *{score}* ពិន្ទុ  |  🎯 ឆ្លើយបាន៖ *{played}* ដង\n"
-                f"🏅 ចំណាត់ថ្នាក់៖ *{rank_display}*\n"
+                f"⭐ ពិន្ទុសរុប៖ *{prof['score']}* ពិន្ទុ  |  🎯 ឆ្លើយបាន៖ *{prof['total_played']}* ដង\n"
+                f"🏅 ចំណាត់ថ្នាក់៖ *{rank_display}*  |  🔥 Streak៖ *{streak_days} ថ្ងៃ*\n"
+                f"🔁 សំណួរត្រូវរំលឹក៖ *{mistakes_cnt}* សំណួរ\n"
                 f"──────────────────────────────\n"
-                f"💡 សូមចុច *'🎯 ចាប់ផ្ដើមតេស្តសមត្ថភាព'* ដើម្បីជ្រើសរើសវិញ្ញាសាទាំង ៩ ប្រធានបទ (រួមទាំង *🎓 ត្រៀមមន្ត្រីក្រមការ*)៖"
+                f"💡 សូមជ្រើសរើស *តេស្តធម្មតា*, *📝 ប្រឡងសាកល្បង (Mock Exam)* ឬ *🔁 រំលឹកសំណួរធ្លាប់ខុស* ខាងក្រោម៖"
             )
             _safe_send_message(
                 bot,
@@ -579,6 +744,7 @@ class TelegramBotManager:
             safe_name = escape_markdown(prof["full_name"])
             safe_badge = escape_markdown(prof["badge"])
             safe_joined = escape_markdown(prof["date_joined"])
+            mistakes_cnt = len(db.get_user_mistakes(user.id))
 
             profile_text = (
                 f"👤 *ព័ត៌មានប្រវត្តិរូបផ្ទាល់ខ្លួន (User Profile)*\n"
@@ -587,8 +753,10 @@ class TelegramBotManager:
                 f"🎖️ មេដាយកិត្តិយស: *{safe_badge}*\n"
                 f"🏅 ចំណាត់ថ្នាក់បច្ចុប្បន្ន: *{rank_str}*\n"
                 f"🎯 ចំនួនឆ្លើយសរុប: *{prof['total_played']}* ដង\n"
-                f"✅ ឆ្លើយត្រូវប្រមាណ: *{prof['correct_count']}* ដង ({prof['accuracy']}%)\n"
+                f"✅ ឆ្លើយត្រូវពិតប្រាកដ: *{prof['correct_count']}* ដង ({prof['accuracy']}%)\n"
                 f"⭐ ពិន្ទុសរុប: *{prof['score']}* ពិន្ទុ\n"
+                f"🔥 លេងជាប់គ្នា (Daily Streak): *{prof.get('streak_days', 0)} ថ្ងៃ*\n"
+                f"🔁 សំណួរធ្លាប់ខុសត្រូវរំលឹក: *{mistakes_cnt}* សំណួរ\n"
                 f"📅 ចូលរួមតាំងពី: {safe_joined}\n"
                 f"──────────────────────────────\n"
                 f"សូមបន្តសាកល្បងចំណេះដឹងរបស់អ្នកជារៀងរាល់ថ្ងៃ! 🙏✨"
@@ -662,6 +830,30 @@ class TelegramBotManager:
                 reply_markup=create_category_keyboard(),
                 parse_mode="Markdown"
             )
+
+        # ------------------------------------------------------
+        # /mock Command (Official Mock Exam Mode)
+        # ------------------------------------------------------
+        @bot.message_handler(commands=["mock", "exam"])
+        def handle_mock_command(message: types.Message):
+            user = message.from_user
+            full_name = f"{user.first_name or ''} {user.last_name or ''}".strip()
+            db.register_user(user.id, user.username or "", full_name)
+            _safe_send_message(
+                bot,
+                message.chat.id,
+                "📝 *មុខងារប្រឡងសាកល្បងស្ដង់ដារ (Mock Exam Mode)*\n"
+                "សូមជ្រើសរើសប្រធានបទវិញ្ញាសាដែលអ្នកចង់ប្រឡងសាកល្បង៖ 🎯",
+                reply_markup=create_category_keyboard(prefix="mockcat"),
+                parse_mode="Markdown"
+            )
+
+        # ------------------------------------------------------
+        # /review Command (Review Wrong Answers Bank)
+        # ------------------------------------------------------
+        @bot.message_handler(commands=["review", "mistakes"])
+        def handle_review_command(message: types.Message):
+            _send_review_mistake_poll(message.chat.id, message.from_user.id)
 
         # ------------------------------------------------------
         # /auto Command (Toggle Auto Next Question)
@@ -779,6 +971,112 @@ class TelegramBotManager:
                     )
                 return
 
+            # 0b. Mock Exam Menu -> Choose Mock Category
+            if data == "btn:mock_exam":
+                mock_prompt = (
+                    "📝 *ប្រឡងសាកល្បងស្ដង់ដារ (Mock Exam Mode)*\n"
+                    "សូមជ្រើសរើសប្រធានបទវិញ្ញាសាដែលអ្នកចង់ប្រឡង៖ 🎯"
+                )
+                try:
+                    _safe_edit_message_text(
+                        bot,
+                        mock_prompt,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        reply_markup=create_category_keyboard(prefix="mockcat"),
+                        parse_mode="Markdown"
+                    )
+                except Exception:
+                    _safe_send_message(
+                        bot,
+                        chat_id,
+                        mock_prompt,
+                        reply_markup=create_category_keyboard(prefix="mockcat"),
+                        parse_mode="Markdown"
+                    )
+                return
+
+            # 0c. Mock Exam Category Selected -> Choose Question Count
+            if data.startswith("mockcat:"):
+                m_cat_key = data.split(":")[1]
+                m_cat_name = escape_markdown(CATEGORY_MAP.get(m_cat_key, "🎲 សំណួរចម្រុះ"))
+                len_prompt = (
+                    f"📝 *ប្រឡងសាកល្បង៖* *{m_cat_name}*\n"
+                    f"សូមជ្រើសរើសចំនួនសំណួរប្រឡងខាងក្រោម (ឆ្លើយត្រូវ >=៧០% ទទួលបានពិន្ទុ Bonus បន្ថែម)៖"
+                )
+                try:
+                    _safe_edit_message_text(
+                        bot,
+                        len_prompt,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        reply_markup=create_mock_length_keyboard(m_cat_key),
+                        parse_mode="Markdown"
+                    )
+                except Exception:
+                    _safe_send_message(
+                        bot,
+                        chat_id,
+                        len_prompt,
+                        reply_markup=create_mock_length_keyboard(m_cat_key),
+                        parse_mode="Markdown"
+                    )
+                return
+
+            # 0d. Start Mock Exam Session
+            if data.startswith("mockstart:"):
+                parts = data.split(":")
+                m_cat_key = parts[1] if len(parts) > 1 else "era"
+                m_diff_key = parts[2] if len(parts) > 2 else "medium"
+                try:
+                    m_total = max(3, min(20, int(parts[3]))) if len(parts) > 3 else 10
+                except ValueError:
+                    m_total = 10
+
+                with _mock_lock:
+                    _active_mock_sessions[user_id] = {
+                        "cat_key": m_cat_key,
+                        "diff_key": m_diff_key,
+                        "total": m_total,
+                        "answered": 0,
+                        "correct": 0,
+                        "wrong_items": [],
+                        "start_time": time.time(),
+                        "chat_id": chat_id
+                    }
+
+                m_cat_name = escape_markdown(CATEGORY_MAP.get(m_cat_key, "🎲 សំណួរចម្រុះ"))
+                _safe_send_message(
+                    bot,
+                    chat_id,
+                    f"🚀 *ចាប់ផ្ដើមការប្រឡងសាកល្បង ({m_total} សំណួរ)* — *{m_cat_name}*\n"
+                    f"សូមផ្តោតអារម្មណ៍ និងជ្រើសរើសចម្លើយដែលត្រឹមត្រូវបំផុត! សំណាងល្អ! 💪",
+                    parse_mode="Markdown"
+                )
+                _send_quiz_poll_to_chat(chat_id, user_id, m_cat_key, m_diff_key, mock_progress=(1, m_total))
+                return
+
+            if data == "btn:mock_noop":
+                return
+
+            if data == "btn:cancel_mock":
+                with _mock_lock:
+                    cancelled = _active_mock_sessions.pop(user_id, None)
+                if cancelled:
+                    _safe_send_message(
+                        bot,
+                        chat_id,
+                        "🛑 *បានបញ្ឈប់ការប្រឡងសាកល្បងហើយ។*\nសូមត្រឡប់ទៅម៉ឺនុយដើមដើម្បីជ្រើសរើសមុខងារផ្សេងទៀត៖",
+                        reply_markup=create_main_menu_keyboard(),
+                        parse_mode="Markdown"
+                    )
+                return
+
+            # 0e. Review Wrong Answers
+            if data == "btn:review_mistakes":
+                _send_review_mistake_poll(chat_id, user_id)
+                return
+
             # 1. Back to Home Menu
             if data == "btn:home":
                 home_msg = (
@@ -835,6 +1133,7 @@ class TelegramBotManager:
                 safe_name = escape_markdown(prof["full_name"])
                 safe_badge = escape_markdown(prof["badge"])
                 safe_joined = escape_markdown(prof["date_joined"])
+                mistakes_cnt = len(db.get_user_mistakes(user_id))
                 profile_text = (
                     f"👤 *ព័ត៌មានប្រវត្តិរូបផ្ទាល់ខ្លួន (User Profile)*\n"
                     f"──────────────────────────────\n"
@@ -842,8 +1141,10 @@ class TelegramBotManager:
                     f"🎖️ មេដាយកិត្តិយស: *{safe_badge}*\n"
                     f"🏅 ចំណាត់ថ្នាក់បច្ចុប្បន្ន: *{rank_str}*\n"
                     f"🎯 ចំនួនឆ្លើយសរុប: *{prof['total_played']}* ដង\n"
-                    f"✅ ឆ្លើយត្រូវប្រមាណ: *{prof['correct_count']}* ដង ({prof['accuracy']}%)\n"
+                    f"✅ ឆ្លើយត្រូវពិតប្រាកដ: *{prof['correct_count']}* ដង ({prof['accuracy']}%)\n"
                     f"⭐ ពិន្ទុសរុប: *{prof['score']}* ពិន្ទុ\n"
+                    f"🔥 លេងជាប់គ្នា (Daily Streak): *{prof.get('streak_days', 0)} ថ្ងៃ*\n"
+                    f"🔁 សំណួរធ្លាប់ខុសត្រូវរំលឹក: *{mistakes_cnt}* សំណួរ\n"
                     f"📅 ចូលរួមតាំងពី: {safe_joined}\n"
                     f"──────────────────────────────\n"
                     f"សូមបន្តសាកល្បងចំណេះដឹងរបស់អ្នកជារៀងរាល់ថ្ងៃ! 🙏✨"
@@ -974,6 +1275,10 @@ class TelegramBotManager:
                     handle_topics_command(message)
                 elif cmd == "/auto":
                     handle_auto_command(message)
+                elif cmd in ("/mock", "/exam"):
+                    handle_mock_command(message)
+                elif cmd in ("/review", "/mistakes"):
+                    handle_review_command(message)
                 else:
                     bot.send_message(
                         message.chat.id,
@@ -1009,6 +1314,8 @@ class TelegramBotManager:
             # Support both integer and dict stored in _active_polls
             should_auto_send = False
             auto_enabled = is_user_auto_next(user.id)
+            poll_mode = "normal"
+            poll_question = ""
             with _polls_lock:
                 poll_info = _active_polls.get(poll_id)
                 last_pref = _user_last_quiz_prefs.get(user.id, ("era", "medium"))
@@ -1016,11 +1323,13 @@ class TelegramBotManager:
                     if isinstance(poll_info, dict):
                         correct_option_id = poll_info.get("correct_option_id", 0)
                         options = poll_info.get("options", [])
+                        poll_question = poll_info.get("question", "")
                         explanation = poll_info.get("explanation", "")
                         cat_key = poll_info.get("cat_key", "general")
                         diff_key = poll_info.get("diff_key", "medium")
                         chat_id = poll_info.get("chat_id", user.id)
-                        if auto_enabled and not poll_info.get("auto_sent", False):
+                        poll_mode = poll_info.get("mode", "normal")
+                        if (poll_mode == "mock" or auto_enabled) and not poll_info.get("auto_sent", False):
                             poll_info["auto_sent"] = True
                             should_auto_send = True
                     else:
@@ -1050,11 +1359,16 @@ class TelegramBotManager:
                 return
 
             is_correct = (chosen_option == correct_option_id)
-            # Zero-latency optimistic score update + background Google Sheets persistence
-            new_played, new_score = db.predict_and_queue_score_update(user.id, is_correct)
+            earned_points = get_points_for_difficulty(diff_key)
+            # Zero-latency optimistic score, exact correct count & daily streak update
+            new_played, new_score = db.predict_and_queue_score_update(
+                user.id,
+                is_correct,
+                points_if_correct=earned_points
+            )
             logger.info(
-                f"User {user.id} ({user.first_name}) answered poll {poll_id}: "
-                f"Correct={is_correct} | TotalPlayed={new_played} | Score={new_score} | AutoNext={should_auto_send}"
+                f"User {user.id} ({user.first_name}) answered poll {poll_id} [{poll_mode}/{diff_key}]: "
+                f"Correct={is_correct} (+{earned_points if is_correct else 0}) | TotalPlayed={new_played} | Score={new_score}"
             )
 
             # Reset anti-spam cooldown since user took time to answer the poll
@@ -1064,6 +1378,110 @@ class TelegramBotManager:
             cat_name = CATEGORY_MAP.get(cat_key, "🎲 សំណួរចម្រុះ")
             diff_name = DIFFICULTY_MAP.get(diff_key, "🟡 មធ្យម")
 
+            # Automatically save wrong answers into persistent User_Mistakes bank
+            if not is_correct and poll_question and len(options) == 4:
+                db.record_user_mistake(user.id, {
+                    "category": cat_name,
+                    "question": poll_question,
+                    "options": options,
+                    "correct_option_id": correct_option_id,
+                    "explanation": explanation,
+                })
+
+            # --------------------------------------------------
+            # MODE A: MOCK EXAM SESSION
+            # --------------------------------------------------
+            if poll_mode == "mock":
+                completed_session = None
+                next_progress = None
+                with _mock_lock:
+                    session = _active_mock_sessions.get(user.id)
+                    if session:
+                        session["answered"] += 1
+                        if is_correct:
+                            session["correct"] += 1
+                        else:
+                            corr_ans = options[correct_option_id] if options and correct_option_id < len(options) else ""
+                            session["wrong_items"].append({
+                                "question": poll_question,
+                                "correct_answer": corr_ans,
+                                "explanation": explanation,
+                            })
+                        if session["answered"] >= session["total"]:
+                            completed_session = _active_mock_sessions.pop(user.id)
+                        else:
+                            next_progress = (session["answered"] + 1, session["total"])
+
+                if completed_session:
+                    pct = (completed_session["correct"] / max(1, completed_session["total"])) * 100.0
+                    bonus = 0
+                    if pct >= 70.0:
+                        bonus = 30 if completed_session["total"] >= 20 else (20 if completed_session["total"] >= 10 else 10)
+                        db.add_bonus_score_async(user.id, bonus)
+                    summary_text = build_mock_exam_summary(completed_session, bonus_points=bonus)
+                    summary_kb = types.InlineKeyboardMarkup(row_width=1)
+                    if completed_session.get("wrong_items"):
+                        summary_kb.add(types.InlineKeyboardButton("🔁 រំលឹកសំណួរធ្លាប់ខុសឥឡូវនេះ", callback_data="btn:review_mistakes"))
+                    summary_kb.add(types.InlineKeyboardButton("📝 ប្រឡងសាកល្បងម្តងទៀត", callback_data="btn:mock_exam"))
+                    summary_kb.add(types.InlineKeyboardButton("🏠 ត្រឡប់ទៅម៉ឺនុយដើម", callback_data="btn:home"))
+                    _safe_send_message(bot, target_chat_id, summary_text, reply_markup=summary_kb, parse_mode="Markdown")
+                    return
+
+                if next_progress:
+                    _send_quiz_poll_to_chat(target_chat_id, user.id, cat_key, diff_key, mock_progress=next_progress)
+                    return
+
+            # --------------------------------------------------
+            # MODE B: REVIEW WRONG ANSWERS
+            # --------------------------------------------------
+            if poll_mode == "review":
+                if is_correct:
+                    rem = db.remove_user_mistake(user.id, poll_question)
+                    if rem == 0:
+                        _safe_send_message(
+                            bot,
+                            target_chat_id,
+                            f"🏆 *អបអរសាទរ! (+{earned_points} ពិន្ទុ)* អ្នកបានយល់ច្បាស់ និងសម្អាតសំណួរធ្លាប់ខុសទាំងអស់ហើយ! 🎉",
+                            reply_markup=create_main_menu_keyboard(),
+                            parse_mode="Markdown"
+                        )
+                        return
+                    if auto_enabled:
+                        _send_review_mistake_poll(target_chat_id, user.id)
+                        return
+                    _safe_send_message(
+                        bot,
+                        target_chat_id,
+                        f"🎉 *ត្រឹមត្រូវ! (+{earned_points} ពិន្ទុ)* បានដកសំណួរនេះចេញពីបញ្ជីខុសហើយ (នៅសល់ *{rem}* សំណួរ)។",
+                        reply_markup=types.InlineKeyboardMarkup(row_width=2).add(
+                            types.InlineKeyboardButton("🔁 រំលឹកសំណួរបន្ទាប់", callback_data="btn:review_mistakes"),
+                            types.InlineKeyboardButton("🏠 ម៉ឺនុយដើម", callback_data="btn:home")
+                        ),
+                        parse_mode="Markdown"
+                    )
+                    return
+
+                raw_correct_text = options[correct_option_id] if options and correct_option_id < len(options) else "ជម្រើសត្រឹមត្រូវ"
+                correct_text = escape_markdown(ai_service.sanitize_khmer_text(raw_correct_text))
+                sanitized_exp = escape_markdown(ai_service.sanitize_khmer_text(explanation))
+                explanation_text = f"\n💡 *ការពន្យល់៖* {sanitized_exp}" if sanitized_exp else ""
+                _safe_send_message(
+                    bot,
+                    target_chat_id,
+                    f"❌ *មិនទាន់ត្រឹមត្រូវទេ!* (សំណួរនេះនៅរក្សាទុកក្នុងបញ្ជីរំលឹក)\n"
+                    f"──────────────────────────────\n"
+                    f"✅ *ចម្លើយដែលត្រឹមត្រូវគឺ៖* *{correct_text}*{explanation_text}",
+                    reply_markup=types.InlineKeyboardMarkup(row_width=2).add(
+                        types.InlineKeyboardButton("🔁 រំលឹកបន្ត", callback_data="btn:review_mistakes"),
+                        types.InlineKeyboardButton("🏠 ម៉ឺនុយដើម", callback_data="btn:home")
+                    ),
+                    parse_mode="Markdown"
+                )
+                return
+
+            # --------------------------------------------------
+            # MODE C: STANDARD CONTINUOUS QUIZ MODE
+            # --------------------------------------------------
             # If Auto-Next is OFF, warm up the next question in background
             if not should_auto_send:
                 threading.Thread(
@@ -1081,7 +1499,7 @@ class TelegramBotManager:
                 # Manual mode (Auto-Next OFF): compact 1-line score confirmation + next button
                 nav_keyboard = create_navigation_keyboard(cat_key, diff_key, user.id)
                 feedback_msg = (
-                    f"🎉 *ត្រឹមត្រូវ! (+១០ ពិន្ទុ)* 👏  |  ⭐ ពិន្ទុសរុប៖ *{new_score}* ពិន្ទុ\n"
+                    f"🎉 *ត្រឹមត្រូវ! (+{earned_points} ពិន្ទុ)* 👏  |  ⭐ ពិន្ទុសរុប៖ *{new_score}* ពិន្ទុ\n"
                     f"👉 *ចុចប៊ូតុងខាងក្រោមដើម្បីបន្ត ឬបើក Auto៖*"
                 )
                 try:

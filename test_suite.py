@@ -213,6 +213,47 @@ def test_bot_cooldown_and_leaderboard():
     bot_service._active_polls.clear()
     logger.info("Markdown escaping & bounded _active_polls memory cap: PASSED")
 
+    # Test difficulty-tiered points, Mock Exam summary & Review Wrong Answers bank
+    assert bot_service.get_points_for_difficulty("easy") == 10
+    assert bot_service.get_points_for_difficulty("medium") == 15
+    assert bot_service.get_points_for_difficulty("hard") == 20
+    main_kb = bot_service.create_main_menu_keyboard()
+    main_btn_texts = [btn.text for row in main_kb.keyboard for btn in row]
+    assert any("Mock Exam" in t for t in main_btn_texts), "Main menu must include Mock Exam button"
+    assert any("រំលឹកសំណួរធ្លាប់ខុស" in t for t in main_btn_texts), "Main menu must include Review Mistakes button"
+
+    mock_summary = bot_service.build_mock_exam_summary({
+        "cat_key": "era",
+        "total": 10,
+        "correct": 8,
+        "start_time": time.time() - 95,
+        "wrong_items": [
+            {"question": "តើសាលាភូមិន្ទរដ្ឋបាលបង្កើតឡើងនៅឆ្នាំណា?", "correct_answer": "ឆ្នាំ ១៩១៤", "explanation": "..."}
+        ]
+    }, bonus_points=20)
+    assert "8 / 10" in mock_summary and "80.0%" in mock_summary and "+20" in mock_summary
+
+    # Test Daily Streak calculation & in-memory User_Mistakes record/remove
+    import db_service
+    from datetime import timedelta
+    today_s = datetime.now().strftime("%Y-%m-%d")
+    yest_s = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    assert db_service.DatabaseService._compute_next_streak("", 0)[0] == 1
+    assert db_service.DatabaseService._compute_next_streak(today_s, 3)[0] == 3
+    assert db_service.DatabaseService._compute_next_streak(yest_s, 3)[0] == 4
+
+    cnt1 = db_service.db.record_user_mistake(test_user_id, {
+        "category": "🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)",
+        "question": "សំណួរសាកល្បងរំលឹក?",
+        "options": ["ក", "ខ", "គ", "ឃ"],
+        "correct_option_id": 1,
+        "explanation": "ពន្យល់សាកល្បង។"
+    }, persist=False)
+    assert cnt1 >= 1
+    cnt2 = db_service.db.remove_user_mistake(test_user_id, "សំណួរសាកល្បងរំលឹក?", persist=False)
+    assert cnt2 == cnt1 - 1
+    logger.info("Tiered scoring, Daily Streak, Mock Exam summary & Review Mistakes bank: PASSED")
+
     # Test Leaderboard formatting in Khmer
     lb_text = bot_service.build_leaderboard_text(user_id=test_user_id)
     assert "តារាងពិន្ទុ" in lb_text, "Leaderboard header missing"

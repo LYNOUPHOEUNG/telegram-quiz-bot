@@ -11,7 +11,7 @@ import json
 import logging
 import threading
 import warnings
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any, Tuple
 from dotenv import load_dotenv
 
@@ -41,13 +41,17 @@ CREDENTIALS_FILE = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "credentials.json
 # Sheet Tab Definitions
 SHEET_TABS = {
     "Settings": ["Key", "Value"],
-    "Users": ["User_ID", "Username", "Full_Name", "Date_Joined", "Total_Played", "Score"],
+    "Users": [
+        "User_ID", "Username", "Full_Name", "Date_Joined",
+        "Total_Played", "Score", "Correct_Count", "Streak_Days", "Last_Played_Date"
+    ],
     "Requests": ["User_ID", "Username", "Topic_Requested", "Date"],
     "Fallback_Quizzes": [
         "Category", "Question", "Option_A", "Option_B",
         "Option_C", "Option_D", "Correct_Index", "Explanation"
     ],
-    "User_History": ["User_ID", "Recent_Questions_JSON", "Updated_At"]
+    "User_History": ["User_ID", "Recent_Questions_JSON", "Updated_At"],
+    "User_Mistakes": ["User_ID", "Mistakes_JSON", "Updated_At"]
 }
 
 # Default settings to seed
@@ -187,6 +191,7 @@ class DatabaseService:
         self._users_cache: List[Dict[str, Any]] = []
         self._users_cache_time: float = 0.0
         self._USERS_TTL: float = 25.0  # 25 seconds TTL
+        self._user_mistakes_cache: Dict[str, List[Dict[str, Any]]] = {}
         
         # Connect & initialize
         self.connect()
@@ -264,11 +269,16 @@ class DatabaseService:
                     existing_worksheets[tab_name] = ws
                 else:
                     ws = existing_worksheets[tab_name]
-                    # Verify headers if sheet is empty
+                    # Verify headers if sheet is empty or missing newly added columns
                     rows = ws.get_all_values()
                     if not rows:
                         logger.info(f"Adding headers to empty tab: '{tab_name}'")
                         ws.append_row(headers)
+                    elif len(rows[0]) < len(headers):
+                        logger.info(f"Extending headers on tab '{tab_name}' ({len(rows[0])} -> {len(headers)} cols)")
+                        if ws.col_count < len(headers):
+                            ws.resize(cols=len(headers) + 1)
+                        ws.update(values=[headers], range_name="A1")
 
             # Auto-delete default 'Sheet1' if our tabs exist and Sheet1 is empty
             if "Sheet1" in existing_worksheets and len(existing_worksheets) > 1:
@@ -413,13 +423,25 @@ class DatabaseService:
                 for r in records:
                     uid = str(r.get("User_ID", "")).strip()
                     if uid:
+                        played_val = int(r.get("Total_Played", 0) or 0)
+                        score_val = int(r.get("Score", 0) or 0)
+                        raw_correct = r.get("Correct_Count", "")
+                        if raw_correct != "" and raw_correct is not None:
+                            correct_val = int(raw_correct or 0)
+                        else:
+                            correct_val = min(played_val, score_val // 10)
+                        streak_val = int(r.get("Streak_Days", 0) or 0)
+                        last_date_val = str(r.get("Last_Played_Date", "") or "").strip()
                         parsed.append({
                             "User_ID": uid,
                             "Username": str(r.get("Username", "")),
                             "Full_Name": str(r.get("Full_Name", "")),
                             "Date_Joined": str(r.get("Date_Joined", "")),
-                            "Total_Played": int(r.get("Total_Played", 0) or 0),
-                            "Score": int(r.get("Score", 0) or 0)
+                            "Total_Played": played_val,
+                            "Score": score_val,
+                            "Correct_Count": correct_val,
+                            "Streak_Days": streak_val,
+                            "Last_Played_Date": last_date_val
                         })
                 self._users_cache = parsed
                 self._users_cache_time = time.time()
@@ -459,7 +481,7 @@ class DatabaseService:
                         return True
 
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                ws.append_row([user_id_str, uname, fname, now_str, 0, 0])
+                ws.append_row([user_id_str, uname, fname, now_str, 0, 0, 0, 0, ""])
                 if self._users_cache:
                     self._users_cache.append({
                         "User_ID": user_id_str,
@@ -467,7 +489,10 @@ class DatabaseService:
                         "Full_Name": fname,
                         "Date_Joined": now_str,
                         "Total_Played": 0,
-                        "Score": 0
+                        "Score": 0,
+                        "Correct_Count": 0,
+                        "Streak_Days": 0,
+                        "Last_Played_Date": ""
                     })
                 logger.info(f"Registered new user: {user_id_str} ({fname})")
                 return True
@@ -483,16 +508,29 @@ class DatabaseService:
                 return u
         return None
 
-    def update_user_score(self, user_id: int, is_correct: bool) -> Tuple[int, int]:
+    @staticmethod
+    def _compute_next_streak(last_played_date: str, current_streak: int) -> Tuple[int, str]:
+        """Calculate updated daily streak count and today's YYYY-MM-DD date string."""
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        yesterday_str = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        clean_last = str(last_played_date or "").strip()
+        if clean_last == today_str:
+            return (max(1, int(current_streak or 0)), today_str)
+        if clean_last == yesterday_str:
+            return (max(1, int(current_streak or 0)) + 1, today_str)
+        return (1, today_str)
+
+    def update_user_score(self, user_id: int, is_correct: bool, points_if_correct: int = 10) -> Tuple[int, int]:
         """
-        Increment Total_Played (+1) and Score (+10 if is_correct else +0) using a single batch write.
+        Increment Total_Played (+1), Score (+points_if_correct if is_correct else +0),
+        exact Correct_Count, and Daily Streak using a single batch write.
         Returns tuple of (new_total_played, new_score).
         """
         if not self.is_connected or not self.spreadsheet:
             return (0, 0)
 
         user_id_str = str(user_id).strip()
-        points_to_add = 10 if is_correct else 0
+        points_to_add = int(points_if_correct) if is_correct else 0
 
         with _db_lock:
             try:
@@ -502,23 +540,35 @@ class DatabaseService:
                 target_row = None
                 current_played = 0
                 current_score = 0
+                current_correct = 0
+                current_streak = 0
+                last_played_date = ""
 
                 for idx, r in enumerate(records, start=2):
                     if str(r.get("User_ID", "")).strip() == user_id_str:
                         target_row = idx
                         current_played = int(r.get("Total_Played", 0) or 0)
                         current_score = int(r.get("Score", 0) or 0)
+                        raw_corr = r.get("Correct_Count", "")
+                        current_correct = int(raw_corr or 0) if raw_corr != "" and raw_corr is not None else min(current_played, current_score // 10)
+                        current_streak = int(r.get("Streak_Days", 0) or 0)
+                        last_played_date = str(r.get("Last_Played_Date", "") or "").strip()
                         break
 
                 new_played = current_played + 1
                 new_score = current_score + points_to_add
+                new_correct = current_correct + (1 if is_correct else 0)
+                new_streak, today_str = self._compute_next_streak(last_played_date, current_streak)
 
                 if target_row:
-                    # Single batch update for Col E (Total_Played) and Col F (Score)
-                    ws.update(values=[[new_played, new_score]], range_name=f"E{target_row}:F{target_row}")
+                    # Single batch update for Col E..I (Total_Played, Score, Correct_Count, Streak_Days, Last_Played_Date)
+                    ws.update(
+                        values=[[new_played, new_score, new_correct, new_streak, today_str]],
+                        range_name=f"E{target_row}:I{target_row}"
+                    )
                 else:
                     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    ws.append_row([user_id_str, "", "Anonymous", now_str, new_played, new_score])
+                    ws.append_row([user_id_str, "", "Anonymous", now_str, new_played, new_score, new_correct, new_streak, today_str])
 
                 # Synchronize in-memory cache immediately
                 found_in_cache = False
@@ -526,6 +576,9 @@ class DatabaseService:
                     if cu["User_ID"] == user_id_str:
                         cu["Total_Played"] = new_played
                         cu["Score"] = new_score
+                        cu["Correct_Count"] = new_correct
+                        cu["Streak_Days"] = new_streak
+                        cu["Last_Played_Date"] = today_str
                         found_in_cache = True
                         break
                 if not found_in_cache and self._users_cache:
@@ -535,7 +588,10 @@ class DatabaseService:
                         "Full_Name": "Anonymous",
                         "Date_Joined": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         "Total_Played": new_played,
-                        "Score": new_score
+                        "Score": new_score,
+                        "Correct_Count": new_correct,
+                        "Streak_Days": new_streak,
+                        "Last_Played_Date": today_str
                     })
 
                 return (new_played, new_score)
@@ -543,13 +599,18 @@ class DatabaseService:
                 logger.error(f"Error updating score for user {user_id}: {e}")
                 return (0, 0)
 
-    def predict_and_queue_score_update(self, user_id: int, is_correct: bool) -> Tuple[int, int]:
+    def predict_and_queue_score_update(
+        self,
+        user_id: int,
+        is_correct: bool,
+        points_if_correct: int = 10
+    ) -> Tuple[int, int]:
         """
-        Optimistically increment user score in memory in ~0ms so Auto-Next delivers
-        instantly, while persisting the batch update to Google Sheets in a daemon thread.
+        Optimistically increment user score, correct count & daily streak in memory in ~0ms
+        so Auto-Next delivers instantly, while persisting the batch update in a daemon thread.
         """
         user_id_str = str(user_id).strip()
-        points = 10 if is_correct else 0
+        points = int(points_if_correct) if is_correct else 0
 
         # Ensure cache is warm once
         users = self._get_cached_users()
@@ -562,6 +623,10 @@ class DatabaseService:
                 if cu["User_ID"] == user_id_str:
                     cu["Total_Played"] = int(cu.get("Total_Played", 0) or 0) + 1
                     cu["Score"] = int(cu.get("Score", 0) or 0) + points
+                    cu["Correct_Count"] = int(cu.get("Correct_Count", 0) or 0) + (1 if is_correct else 0)
+                    ns, today_str = self._compute_next_streak(cu.get("Last_Played_Date", ""), cu.get("Streak_Days", 0))
+                    cu["Streak_Days"] = ns
+                    cu["Last_Played_Date"] = today_str
                     new_played = cu["Total_Played"]
                     new_score = cu["Score"]
                     matched = True
@@ -575,10 +640,26 @@ class DatabaseService:
 
         threading.Thread(
             target=self.update_user_score,
-            args=(user_id, is_correct),
+            args=(user_id, is_correct, points_if_correct),
             daemon=True
         ).start()
         return (new_played, new_score)
+
+    def add_bonus_score_async(self, user_id: int, bonus_points: int) -> None:
+        """Grant bonus points (e.g., passing Mock Exam) optimistically in cache and persist in background."""
+        if bonus_points <= 0:
+            return
+        user_id_str = str(user_id).strip()
+        with _db_lock:
+            for cu in self._users_cache:
+                if cu["User_ID"] == user_id_str:
+                    cu["Score"] = int(cu.get("Score", 0) or 0) + int(bonus_points)
+                    break
+        threading.Thread(
+            target=self.adjust_user_score,
+            args=(user_id, int(bonus_points)),
+            daemon=True
+        ).start()
 
     def get_top_leaderboard(self, limit: int = 10) -> List[Dict[str, Any]]:
         """Fetch the top users sorted descending by Score using cached Users snapshot."""
@@ -728,9 +809,10 @@ class DatabaseService:
         rank = user_record["Rank"] if user_record else None
         played = user_record["Total_Played"] if user_record else 0
         score = user_record["Score"] if user_record else 0
+        correct_count = min(played, user_record.get("Correct_Count", score // 10)) if user_record else 0
+        streak_days = user_record.get("Streak_Days", 0) if user_record else 0
+        last_played_date = user_record.get("Last_Played_Date", "") if user_record else ""
 
-        # Estimate correct answers (each correct is 10 points)
-        correct_count = score // 10
         accuracy = round((correct_count / played * 100), 1) if played > 0 else 0.0
 
         # Cultural Badges based on score
@@ -755,6 +837,8 @@ class DatabaseService:
             "score": score,
             "correct_count": correct_count,
             "accuracy": accuracy,
+            "streak_days": streak_days,
+            "last_played_date": last_played_date,
             "badge": badge
         }
 
@@ -856,7 +940,7 @@ class DatabaseService:
                 records = ws.get_all_records()
                 for idx, r in enumerate(records, start=2):
                     if str(r.get("User_ID", "")).strip() == user_id_str:
-                        ws.update(values=[[0, 0]], range_name=f"E{idx}:F{idx}")
+                        ws.update(values=[[0, 0, 0, 0, ""]], range_name=f"E{idx}:I{idx}")
                         self._users_cache_time = 0.0
                         logger.info(f"Reset scores for user {user_id} to 0.")
                         return True
@@ -877,8 +961,8 @@ class DatabaseService:
                 if not records:
                     return True
                 num_rows = len(records)
-                zero_data = [[0, 0] for _ in range(num_rows)]
-                ws.update(values=zero_data, range_name=f"E2:F{num_rows + 1}")
+                zero_data = [[0, 0, 0, 0, ""] for _ in range(num_rows)]
+                ws.update(values=zero_data, range_name=f"E2:I{num_rows + 1}")
                 self._users_cache_time = 0.0
                 logger.info(f"Reset leaderboard scores for all {num_rows} users.")
                 return True
@@ -1030,6 +1114,148 @@ class DatabaseService:
             except Exception as e:
                 logger.warning(f"Error saving User_History for {user_id}: {e}")
                 return False
+
+    # ==========================================================
+    # PERSISTENT USER MISTAKES BANK (REVIEW WRONG ANSWERS)
+    # ==========================================================
+
+    def get_user_mistakes(self, user_id: int, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        """Load persisted wrong-answer quizzes for a user (cached in memory)."""
+        if not user_id:
+            return []
+        user_id_str = str(user_id).strip()
+        if not force_refresh and user_id_str in self._user_mistakes_cache:
+            return [dict(m) for m in self._user_mistakes_cache[user_id_str]]
+
+        if not self.is_connected or not self.spreadsheet:
+            return []
+
+        with _db_lock:
+            try:
+                try:
+                    ws = self.spreadsheet.worksheet("User_Mistakes")
+                except gspread.WorksheetNotFound:
+                    ws = self.spreadsheet.add_worksheet(title="User_Mistakes", rows=200, cols=5)
+                    ws.append_row(SHEET_TABS["User_Mistakes"])
+                    self._user_mistakes_cache[user_id_str] = []
+                    return []
+
+                records = ws.get_all_records()
+                for r in records:
+                    if str(r.get("User_ID", "")).strip() == user_id_str:
+                        raw_json = str(r.get("Mistakes_JSON", "[]")).strip()
+                        parsed = json.loads(raw_json) if raw_json else []
+                        valid = [
+                            m for m in parsed
+                            if isinstance(m, dict) and m.get("question") and isinstance(m.get("options"), list) and len(m["options"]) == 4
+                        ]
+                        self._user_mistakes_cache[user_id_str] = valid[-40:]
+                        return [dict(m) for m in self._user_mistakes_cache[user_id_str]]
+
+                self._user_mistakes_cache[user_id_str] = []
+                return []
+            except Exception as e:
+                logger.warning(f"Error loading User_Mistakes for {user_id}: {e}")
+                return []
+
+    def _save_user_mistakes_to_sheet(self, user_id: int, mistakes: List[Dict[str, Any]]) -> bool:
+        """Persist up to 40 compact mistake quizzes to Google Sheets User_Mistakes tab."""
+        if not self.is_connected or not self.spreadsheet or not user_id:
+            return False
+
+        user_id_str = str(user_id).strip()
+        compact = [
+            {
+                "category": str(m.get("category", "🎲 សំណួរចម្រុះ"))[:60],
+                "question": str(m.get("question", ""))[:260],
+                "options": [str(opt)[:95] for opt in m.get("options", [])[:4]],
+                "correct_option_id": int(m.get("correct_option_id", 0)),
+                "explanation": str(m.get("explanation", ""))[:195],
+            }
+            for m in mistakes[-40:]
+            if m.get("question") and isinstance(m.get("options"), list) and len(m["options"]) == 4
+        ]
+        payload = json.dumps(compact, ensure_ascii=False)
+        while len(payload) > 45000 and len(compact) > 5:
+            compact = compact[5:]
+            payload = json.dumps(compact, ensure_ascii=False)
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with _db_lock:
+            try:
+                try:
+                    ws = self.spreadsheet.worksheet("User_Mistakes")
+                except gspread.WorksheetNotFound:
+                    ws = self.spreadsheet.add_worksheet(title="User_Mistakes", rows=200, cols=5)
+                    ws.append_row(SHEET_TABS["User_Mistakes"])
+
+                col_ids = ws.col_values(1)
+                target_row = None
+                for idx, val in enumerate(col_ids, start=1):
+                    if idx == 1:
+                        continue
+                    if str(val).strip() == user_id_str:
+                        target_row = idx
+                        break
+
+                if target_row:
+                    ws.update(values=[[payload, now_str]], range_name=f"B{target_row}:C{target_row}")
+                else:
+                    ws.append_row([user_id_str, payload, now_str])
+                return True
+            except Exception as e:
+                logger.warning(f"Error saving User_Mistakes for {user_id}: {e}")
+                return False
+
+    def record_user_mistake(self, user_id: int, quiz_data: Dict[str, Any], persist: bool = True) -> int:
+        """Save a wrongly answered quiz into the user's mistakes bank and return total count."""
+        if not user_id or not quiz_data or not quiz_data.get("question"):
+            return 0
+        options = quiz_data.get("options", [])
+        if not isinstance(options, list) or len(options) != 4:
+            return 0
+
+        user_id_str = str(user_id).strip()
+        existing = self.get_user_mistakes(user_id)
+        q_clean = str(quiz_data["question"]).strip()
+
+        # Deduplicate by exact question text (keep latest at end)
+        filtered = [m for m in existing if str(m.get("question", "")).strip() != q_clean]
+        filtered.append({
+            "category": str(quiz_data.get("category", "🎲 សំណួរចម្រុះ")),
+            "question": q_clean,
+            "options": [str(opt) for opt in options],
+            "correct_option_id": int(quiz_data.get("correct_option_id", 0)),
+            "explanation": str(quiz_data.get("explanation", "")),
+        })
+        filtered = filtered[-40:]
+        self._user_mistakes_cache[user_id_str] = filtered
+
+        if persist:
+            threading.Thread(
+                target=self._save_user_mistakes_to_sheet,
+                args=(user_id, list(filtered)),
+                daemon=True
+            ).start()
+        return len(filtered)
+
+    def remove_user_mistake(self, user_id: int, question_text: str, persist: bool = True) -> int:
+        """Remove a mastered question from the user's mistakes bank and return remaining count."""
+        if not user_id or not question_text:
+            return 0
+        user_id_str = str(user_id).strip()
+        existing = self.get_user_mistakes(user_id)
+        q_clean = str(question_text).strip()
+        remaining = [m for m in existing if str(m.get("question", "")).strip() != q_clean]
+        self._user_mistakes_cache[user_id_str] = remaining
+
+        if persist and len(remaining) != len(existing):
+            threading.Thread(
+                target=self._save_user_mistakes_to_sheet,
+                args=(user_id, list(remaining)),
+                daemon=True
+            ).start()
+        return len(remaining)
 
     # ==========================================================
     # STATS HELPERS

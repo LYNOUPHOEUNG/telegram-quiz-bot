@@ -911,7 +911,10 @@ with tab_users_mgr:
             "Full_Name": "ឈ្មោះពេញ (Full Name)",
             "Date_Joined": "កាលបរិច្ឆេទចូលរួម",
             "Total_Played": "ចំនួនឆ្លើយសរុប",
-            "Score": "ពិន្ទុសរុប"
+            "Score": "ពិន្ទុសរុប",
+            "Correct_Count": "ឆ្លើយត្រូវ",
+            "Streak_Days": "Streak (ថ្ងៃ)",
+            "Last_Played_Date": "លេងចុងក្រោយ"
         })
         st.dataframe(df_display_u, width="stretch", hide_index=True)
 
@@ -925,8 +928,8 @@ with tab_users_mgr:
                 prof = db.get_user_profile(int(selected_uid))
                 st.markdown(f"**ឈ្មោះ:** `{prof['full_name']}`")
                 st.markdown(f"**មេដាយ:** `{prof['badge']}`")
-                st.markdown(f"**ពិន្ទុបច្ចុប្បន្ន:** `{prof['score']}` ពិន្ទុ | **ឆ្លើយ:** `{prof['total_played']}` ដង")
-                st.markdown(f"**អត្រាត្រឹមត្រូវ:** `{prof['accuracy']}%`")
+                st.markdown(f"**ពិន្ទុបច្ចុប្បន្ន:** `{prof['score']}` ពិន្ទុ | **ឆ្លើយ:** `{prof['total_played']}` ដង (ត្រូវ `{prof['correct_count']}`)")
+                st.markdown(f"**អត្រាត្រឹមត្រូវ:** `{prof['accuracy']}%` | **🔥 Streak:** `{prof.get('streak_days', 0)}` ថ្ងៃ")
 
         with col_u2:
             st.markdown("##### ➕ បន្ថែម ឬដកពិន្ទុ (Adjust Score)")
