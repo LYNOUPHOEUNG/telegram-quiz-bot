@@ -16,17 +16,23 @@ logger = logging.getLogger("cloud_entry")
 
 
 def main():
-    # 1. Start Telegram Bot immediately on container boot
+    # 1. Start Telegram Bot & APScheduler runtime immediately on container boot
     try:
         from bot_service import bot_manager
+        from runtime_service import get_runtime
+
         token = bot_manager.get_token()
         if token:
             ok, msg = bot_manager.start()
             logger.info(f"Cloud boot Telegram Bot start: {ok} ({msg})")
         else:
             logger.warning("No TELEGRAM_BOT_TOKEN found on cloud boot; waiting for Admin UI setup.")
+
+        runtime = get_runtime()
+        runtime.sync_schedule_from_db()
+        logger.info("Cloud boot SystemRuntime scheduler synchronized.")
     except Exception as e:
-        logger.error(f"Error starting Telegram Bot on cloud boot: {e}", exc_info=True)
+        logger.error(f"Error starting Telegram Bot / Scheduler on cloud boot: {e}", exc_info=True)
 
     # 2. Launch Streamlit Web Server bound to cloud $PORT
     port = os.getenv("PORT", "8501")

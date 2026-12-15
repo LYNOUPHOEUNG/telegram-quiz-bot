@@ -8,6 +8,7 @@ import os
 import time
 import logging
 import threading
+from collections import OrderedDict
 from typing import Dict, Any, Optional, Tuple, List, Set
 
 import telebot
@@ -33,20 +34,127 @@ COOLDOWN_SECONDS = 3.0
 
 # Per-user Auto-Next Question preference (defaults to True for seamless continuous play)
 _user_auto_next: Dict[int, bool] = {}
+_auto_next_loaded: bool = False
+_auto_next_lock = threading.Lock()
+
+
+def _ensure_auto_next_loaded() -> None:
+    """Lazy-load persisted Auto-Next opt-outs from Settings once per process."""
+    global _auto_next_loaded
+    if _auto_next_loaded:
+        return
+    with _auto_next_lock:
+        if _auto_next_loaded:
+            return
+        try:
+            raw = db.get_setting("AUTO_NEXT_DISABLED_USERS", "")
+            if raw:
+                for token in str(raw).split(","):
+                    token = token.strip()
+                    if token.isdigit():
+                        uid = int(token)
+                        if uid not in _user_auto_next:
+                            _user_auto_next[uid] = False
+        except Exception as e:
+            logger.debug(f"Could not load AUTO_NEXT_DISABLED_USERS: {e}")
+        finally:
+            _auto_next_loaded = True
+
+
+def _persist_auto_next_async() -> None:
+    """Persist disabled Auto-Next user IDs to Google Sheets Settings in background."""
+    def _worker():
+        with _auto_next_lock:
+            disabled_ids = [
+                str(uid) for uid, enabled in sorted(_user_auto_next.items()) if not enabled
+            ]
+            serialized = ",".join(disabled_ids)
+        try:
+            db.set_setting("AUTO_NEXT_DISABLED_USERS", serialized)
+        except Exception as e:
+            logger.debug(f"Could not persist AUTO_NEXT_DISABLED_USERS: {e}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
 
 def is_user_auto_next(user_id: int) -> bool:
     """Return whether Auto-Next Question is enabled for this user (default: True)."""
+    _ensure_auto_next_loaded()
     return _user_auto_next.get(user_id, True)
 
-def toggle_user_auto_next(user_id: int) -> bool:
+
+def toggle_user_auto_next(user_id: int, persist: bool = True) -> bool:
     """Toggle Auto-Next Question mode for this user and return the new state."""
-    new_state = not is_user_auto_next(user_id)
-    _user_auto_next[user_id] = new_state
+    _ensure_auto_next_loaded()
+    with _auto_next_lock:
+        new_state = not _user_auto_next.get(user_id, True)
+        _user_auto_next[user_id] = new_state
+    if persist:
+        _persist_auto_next_async()
     return new_state
 
-# In-memory mapping for active polls: poll_id -> poll metadata dict
-_active_polls: Dict[str, Any] = {}
+
+def escape_markdown(text: Any) -> str:
+    """Escape Telegram legacy Markdown v1 special characters (_, *, `, [) in dynamic strings."""
+    if text is None:
+        return ""
+    s = str(text).rstrip("\\")
+    for ch in ("_", "*", "`", "["):
+        s = s.replace(ch, f"\\{ch}")
+    return s
+
+
+def _safe_send_message(bot: telebot.TeleBot, chat_id: Any, text: str, **kwargs):
+    """Send a Telegram message, automatically falling back to plain text on Markdown entity errors."""
+    try:
+        return bot.send_message(chat_id, text, **kwargs)
+    except ApiTelegramException as ex:
+        if kwargs.get("parse_mode") and ("can't parse entities" in str(ex).lower() or "bad request" in str(ex).lower()):
+            fallback_kwargs = {k: v for k, v in kwargs.items() if k != "parse_mode"}
+            plain_text = text.replace("\\_", "_").replace("\\*", "*").replace("\\`", "`").replace("\\[", "[")
+            return bot.send_message(chat_id, plain_text, **fallback_kwargs)
+        raise
+
+
+def _safe_edit_message_text(bot: telebot.TeleBot, text: str, chat_id: Any, message_id: int, **kwargs):
+    """Edit a Telegram message, automatically falling back to plain text on Markdown entity errors."""
+    try:
+        return bot.edit_message_text(text, chat_id=chat_id, message_id=message_id, **kwargs)
+    except ApiTelegramException as ex:
+        if "message is not modified" in str(ex).lower():
+            return None
+        if kwargs.get("parse_mode") and ("can't parse entities" in str(ex).lower() or "bad request" in str(ex).lower()):
+            fallback_kwargs = {k: v for k, v in kwargs.items() if k != "parse_mode"}
+            plain_text = text.replace("\\_", "_").replace("\\*", "*").replace("\\`", "`").replace("\\[", "[")
+            return bot.edit_message_text(plain_text, chat_id=chat_id, message_id=message_id, **fallback_kwargs)
+        raise
+
+
+# Bounded in-memory mapping for active polls: poll_id -> poll metadata dict
+MAX_ACTIVE_POLLS = 500
+_active_polls: "OrderedDict[str, Any]" = OrderedDict()
 _polls_lock = threading.Lock()
+
+# Remember each user's last selected (cat_key, diff_key) to recover gracefully after restarts
+_user_last_quiz_prefs: "OrderedDict[int, Tuple[str, str]]" = OrderedDict()
+
+
+def _register_active_poll(poll_id: str, metadata: Dict[str, Any]) -> None:
+    """Store active poll metadata while bounding memory usage to MAX_ACTIVE_POLLS."""
+    with _polls_lock:
+        _active_polls[poll_id] = metadata
+        _active_polls.move_to_end(poll_id)
+        while len(_active_polls) > MAX_ACTIVE_POLLS:
+            _active_polls.popitem(last=False)
+
+
+def _record_user_quiz_pref(user_id: int, cat_key: str, diff_key: str) -> None:
+    """Remember user's last quiz category and difficulty (bounded to 1000 users)."""
+    with _polls_lock:
+        _user_last_quiz_prefs[user_id] = (cat_key, diff_key)
+        _user_last_quiz_prefs.move_to_end(user_id)
+        while len(_user_last_quiz_prefs) > 1000:
+            _user_last_quiz_prefs.popitem(last=False)
 
 # High-speed background pre-fetching cache: (user_id, category, difficulty) -> pre-generated quiz
 _prefetched_quizzes: Dict[Tuple[int, str, str], Dict[str, Any]] = {}
@@ -105,10 +213,16 @@ DIFFICULTY_MAP = {
 
 def check_and_set_cooldown(user_id: int) -> Tuple[bool, int]:
     """
-    Enforce 5-second cooldown per user.
+    Enforce 3-second cooldown per user.
     Returns (is_allowed, remaining_seconds).
     """
     now = time.time()
+    if len(_user_cooldowns) > 1000:
+        cutoff = now - 60.0
+        stale = [uid for uid, ts in list(_user_cooldowns.items()) if ts < cutoff]
+        for uid in stale:
+            _user_cooldowns.pop(uid, None)
+
     last = _user_cooldowns.get(user_id, 0.0)
     elapsed = now - last
     if elapsed < COOLDOWN_SECONDS:
@@ -229,7 +343,8 @@ def build_leaderboard_text(user_id: Optional[int] = None) -> str:
         for u in top_users:
             rank = u["Rank"]
             medal = medals.get(rank, f"{rank}.")
-            name = u["Full_Name"] or u["Username"] or f"User_{u['User_ID'][:4]}"
+            raw_name = u["Full_Name"] or u["Username"] or f"User_{str(u['User_ID'])[:4]}"
+            name = escape_markdown(raw_name)
             played = u["Total_Played"]
             score = u["Score"]
             text += f"{medal} *{name}* — {score} ពិន្ទុ (ឆ្លើយ {played} ដង)\n"
@@ -316,6 +431,7 @@ class TelegramBotManager:
             """Deliver a quiz poll cleanly (using prefetch when ready) and warm up the next one."""
             category_name = CATEGORY_MAP.get(cat_key, "🎲 សំណួរចម្រុះ")
             difficulty_name = DIFFICULTY_MAP.get(diff_key, "🟡 មធ្យម")
+            _record_user_quiz_pref(target_user_id, cat_key, diff_key)
             prefetch_key = (target_user_id, category_name, difficulty_name)
 
             prefetched_quiz = None
@@ -370,8 +486,9 @@ class TelegramBotManager:
                     reply_markup=action_kb
                 )
 
-                with _polls_lock:
-                    _active_polls[poll_msg.poll.id] = {
+                _register_active_poll(
+                    poll_msg.poll.id,
+                    {
                         "correct_option_id": quiz_data["correct_option_id"],
                         "options": quiz_data["options"],
                         "question": quiz_data["question"],
@@ -381,6 +498,7 @@ class TelegramBotManager:
                         "chat_id": target_chat_id,
                         "auto_sent": False
                     }
+                )
 
                 # Silently pre-generate the NEXT question while user answers this poll
                 threading.Thread(
@@ -411,12 +529,13 @@ class TelegramBotManager:
 
             # Register user in Google Sheets without duplicates
             db.register_user(user.id, username, full_name)
+            safe_full_name = escape_markdown(full_name)
 
             rank, played, score = db.get_user_rank_and_stats(user.id)
             rank_display = f"លេខ {rank}" if rank else "មិនទាន់មាន"
 
             welcome_msg = (
-                f"សួស្ដីបាទ/ចាស *{full_name}* 🙏🇰🇭\n"
+                f"សួស្ដីបាទ/ចាស *{safe_full_name}* 🙏🇰🇭\n"
                 f"សូមស្វាគមន៍មកកាន់ *ប្រព័ន្ធតេស្តសមត្ថភាព និងត្រៀមប្រឡងមន្ត្រីរាជការ*! ✨\n"
                 f"──────────────────────────────\n"
                 f"👤 *ព័ត៌មានផ្ទាល់ខ្លួនរបស់អ្នក៖*\n"
@@ -425,7 +544,8 @@ class TelegramBotManager:
                 f"──────────────────────────────\n"
                 f"💡 សូមចុច *'🎯 ចាប់ផ្ដើមតេស្តសមត្ថភាព'* ដើម្បីជ្រើសរើសវិញ្ញាសាទាំង ៩ ប្រធានបទ (រួមទាំង *🎓 ត្រៀមមន្ត្រីក្រមការ*)៖"
             )
-            bot.send_message(
+            _safe_send_message(
+                bot,
                 message.chat.id,
                 welcome_msg,
                 reply_markup=create_main_menu_keyboard(),
@@ -438,7 +558,8 @@ class TelegramBotManager:
         @bot.message_handler(commands=["rank", "leaderboard"])
         def handle_rank_command(message: types.Message):
             leaderboard_text = build_leaderboard_text(message.from_user.id)
-            bot.send_message(
+            _safe_send_message(
+                bot,
                 message.chat.id,
                 leaderboard_text,
                 reply_markup=types.InlineKeyboardMarkup().add(
@@ -455,21 +576,25 @@ class TelegramBotManager:
             user = message.from_user
             prof = db.get_user_profile(user.id)
             rank_str = f"លេខ {prof['rank']}" if prof["rank"] else "មិនទាន់មានចំណាត់ថ្នាក់"
-            
+            safe_name = escape_markdown(prof["full_name"])
+            safe_badge = escape_markdown(prof["badge"])
+            safe_joined = escape_markdown(prof["date_joined"])
+
             profile_text = (
                 f"👤 *ព័ត៌មានប្រវត្តិរូបផ្ទាល់ខ្លួន (User Profile)*\n"
                 f"──────────────────────────────\n"
-                f"📛 ឈ្មោះ: *{prof['full_name']}*\n"
-                f"🎖️ មេដាយកិត្តិយស: *{prof['badge']}*\n"
+                f"📛 ឈ្មោះ: *{safe_name}*\n"
+                f"🎖️ មេដាយកិត្តិយស: *{safe_badge}*\n"
                 f"🏅 ចំណាត់ថ្នាក់បច្ចុប្បន្ន: *{rank_str}*\n"
                 f"🎯 ចំនួនឆ្លើយសរុប: *{prof['total_played']}* ដង\n"
                 f"✅ ឆ្លើយត្រូវប្រមាណ: *{prof['correct_count']}* ដង ({prof['accuracy']}%)\n"
                 f"⭐ ពិន្ទុសរុប: *{prof['score']}* ពិន្ទុ\n"
-                f"📅 ចូលរួមតាំងពី: {prof['date_joined']}\n"
+                f"📅 ចូលរួមតាំងពី: {safe_joined}\n"
                 f"──────────────────────────────\n"
                 f"សូមបន្តសាកល្បងចំណេះដឹងរបស់អ្នកជារៀងរាល់ថ្ងៃ! 🙏✨"
             )
-            bot.send_message(
+            _safe_send_message(
+                bot,
                 message.chat.id,
                 profile_text,
                 reply_markup=types.InlineKeyboardMarkup().add(
@@ -499,10 +624,14 @@ class TelegramBotManager:
         # ------------------------------------------------------
         @bot.message_handler(commands=["request"])
         def handle_request_command(message: types.Message):
+            cancel_kb = types.InlineKeyboardMarkup().add(
+                types.InlineKeyboardButton("❌ បោះបង់ (Cancel)", callback_data="btn:cancel_request")
+            )
             msg = bot.send_message(
                 message.chat.id,
                 "🙏 សូមមេត្តាវាយបញ្ចូលប្រធានបទ ឬចំណេះដឹងដែលអ្នកចង់ឱ្យមាននៅក្នុងកម្រងសំណួរនេះ៖\n"
-                "(ឧទាហរណ៍៖ ប្រវត្តិប្រាសាទបាយ័ន, ច្បាប់ពន្ធដារ, ឬរូបវិទ្យា)"
+                "(ឧទាហរណ៍៖ ប្រវត្តិប្រាសាទបាយ័ន, ច្បាប់ពន្ធដារ, ឬរូបវិទ្យា)",
+                reply_markup=cancel_kb
             )
             bot.register_next_step_handler(msg, process_topic_request)
 
@@ -563,6 +692,37 @@ class TelegramBotManager:
             chat_id = call.message.chat.id
             user_id = call.from_user.id
             message_id = call.message.message_id
+
+            # Clear any pending next-step handler (such as /request) when user clicks any inline button
+            try:
+                bot.clear_step_handler_by_chat_id(chat_id)
+            except Exception:
+                pass
+
+            if data == "btn:cancel_request":
+                bot.answer_callback_query(call.id, "បានបោះបង់ការស្នើសុំប្រធានបទ។")
+                home_msg = (
+                    "🏠 *ម៉ឺនុយដើម (Main Menu)*\n\n"
+                    "💡 សូមចុច *'🎯 ចាប់ផ្ដើមតេស្ដសមត្ថភាព'* ដើម្បីចាប់ផ្តើមលេង ឬពិនិត្យមើលពិន្ទុរបស់អ្នក៖ 🙏"
+                )
+                try:
+                    _safe_edit_message_text(
+                        bot,
+                        home_msg,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        reply_markup=create_main_menu_keyboard(),
+                        parse_mode="Markdown"
+                    )
+                except Exception:
+                    _safe_send_message(
+                        bot,
+                        chat_id,
+                        home_msg,
+                        reply_markup=create_main_menu_keyboard(),
+                        parse_mode="Markdown"
+                    )
+                return
 
             # Toggle Auto Next Question directly from any Poll or feedback message
             if data.startswith("toggle:auto:"):
@@ -646,7 +806,8 @@ class TelegramBotManager:
             if data == "btn:rank":
                 leaderboard_text = build_leaderboard_text(user_id)
                 try:
-                    bot.edit_message_text(
+                    _safe_edit_message_text(
+                        bot,
                         leaderboard_text,
                         chat_id=chat_id,
                         message_id=message_id,
@@ -656,7 +817,8 @@ class TelegramBotManager:
                         parse_mode="Markdown"
                     )
                 except Exception:
-                    bot.send_message(
+                    _safe_send_message(
+                        bot,
                         chat_id,
                         leaderboard_text,
                         reply_markup=types.InlineKeyboardMarkup().add(
@@ -670,21 +832,25 @@ class TelegramBotManager:
             if data == "btn:profile":
                 prof = db.get_user_profile(user_id)
                 rank_str = f"លេខ {prof['rank']}" if prof["rank"] else "មិនទាន់មានចំណាត់ថ្នាក់"
+                safe_name = escape_markdown(prof["full_name"])
+                safe_badge = escape_markdown(prof["badge"])
+                safe_joined = escape_markdown(prof["date_joined"])
                 profile_text = (
                     f"👤 *ព័ត៌មានប្រវត្តិរូបផ្ទាល់ខ្លួន (User Profile)*\n"
                     f"──────────────────────────────\n"
-                    f"📛 ឈ្មោះ: *{prof['full_name']}*\n"
-                    f"🎖️ មេដាយកិត្តិយស: *{prof['badge']}*\n"
+                    f"📛 ឈ្មោះ: *{safe_name}*\n"
+                    f"🎖️ មេដាយកិត្តិយស: *{safe_badge}*\n"
                     f"🏅 ចំណាត់ថ្នាក់បច្ចុប្បន្ន: *{rank_str}*\n"
                     f"🎯 ចំនួនឆ្លើយសរុប: *{prof['total_played']}* ដង\n"
                     f"✅ ឆ្លើយត្រូវប្រមាណ: *{prof['correct_count']}* ដង ({prof['accuracy']}%)\n"
                     f"⭐ ពិន្ទុសរុប: *{prof['score']}* ពិន្ទុ\n"
-                    f"📅 ចូលរួមតាំងពី: {prof['date_joined']}\n"
+                    f"📅 ចូលរួមតាំងពី: {safe_joined}\n"
                     f"──────────────────────────────\n"
                     f"សូមបន្តសាកល្បងចំណេះដឹងរបស់អ្នកជារៀងរាល់ថ្ងៃ! 🙏✨"
                 )
                 try:
-                    bot.edit_message_text(
+                    _safe_edit_message_text(
+                        bot,
                         profile_text,
                         chat_id=chat_id,
                         message_id=message_id,
@@ -694,7 +860,8 @@ class TelegramBotManager:
                         parse_mode="Markdown"
                     )
                 except Exception:
-                    bot.send_message(
+                    _safe_send_message(
+                        bot,
                         chat_id,
                         profile_text,
                         reply_markup=types.InlineKeyboardMarkup().add(
@@ -731,10 +898,14 @@ class TelegramBotManager:
 
             # 3. Topic Request Button
             if data == "btn:request":
+                cancel_kb = types.InlineKeyboardMarkup().add(
+                    types.InlineKeyboardButton("❌ បោះបង់ (Cancel)", callback_data="btn:cancel_request")
+                )
                 msg = bot.send_message(
                     chat_id,
                     "🙏 សូមមេត្តាវាយបញ្ចូលប្រធានបទ ឬចំណេះដឹងដែលអ្នកចង់ឱ្យមាននៅក្នុងកម្រងសំណួរនេះ៖\n"
-                    "(ឧទាហរណ៍៖ ប្រវត្តិប្រាសាទបាយ័ន, ច្បាប់ពន្ធដារ, ឬរូបវិទ្យា)"
+                    "(ឧទាហរណ៍៖ ប្រវត្តិប្រាសាទបាយ័ន, ច្បាប់ពន្ធដារ, ឬរូបវិទ្យា)",
+                    reply_markup=cancel_kb
                 )
                 bot.register_next_step_handler(msg, process_topic_request)
                 return
@@ -742,13 +913,14 @@ class TelegramBotManager:
             # 4. Category Selected -> Show Difficulty
             if data.startswith("cat:"):
                 cat_key = data.split(":")[1]
-                cat_name = CATEGORY_MAP.get(cat_key, "🎲 ចម្រុះ")
+                cat_name = escape_markdown(CATEGORY_MAP.get(cat_key, "🎲 ចម្រុះ"))
                 diff_prompt = (
                     f"លោកអ្នកបានជ្រើសរើសប្រធានបទ៖ *{cat_name}*\n"
                     f"សូមជ្រើសរើសកម្រិតលំបាកនៃសំណួរ៖ 🎯"
                 )
                 try:
-                    bot.edit_message_text(
+                    _safe_edit_message_text(
+                        bot,
                         diff_prompt,
                         chat_id=chat_id,
                         message_id=message_id,
@@ -756,7 +928,8 @@ class TelegramBotManager:
                         parse_mode="Markdown"
                     )
                 except Exception:
-                    bot.send_message(
+                    _safe_send_message(
+                        bot,
                         chat_id,
                         diff_prompt,
                         reply_markup=create_difficulty_keyboard(cat_key),
@@ -775,13 +948,38 @@ class TelegramBotManager:
         # Topic Request Next Step Handler
         # ------------------------------------------------------
         def process_topic_request(message: types.Message):
-            topic = message.text
+            topic = (message.text or "").strip()
             if not topic:
                 bot.send_message(
                     message.chat.id,
                     "មិនមានអត្ថបទត្រូវបានរកឃើញឡើយ។ ត្រឡប់ទៅម៉ឺនុយដើមវិញ។",
                     reply_markup=create_main_keyboard()
                 )
+                return
+
+            # Guard against logging slash commands if the user changed their mind
+            if topic.startswith("/"):
+                cmd = topic.split()[0].split("@")[0].lower()
+                if cmd == "/start":
+                    handle_start(message)
+                elif cmd == "/quiz":
+                    handle_quiz_command(message)
+                elif cmd in ("/rank", "/leaderboard"):
+                    handle_rank_command(message)
+                elif cmd in ("/profile", "/me"):
+                    handle_profile_command(message)
+                elif cmd == "/help":
+                    handle_help_command(message)
+                elif cmd in ("/topics", "/categories"):
+                    handle_topics_command(message)
+                elif cmd == "/auto":
+                    handle_auto_command(message)
+                else:
+                    bot.send_message(
+                        message.chat.id,
+                        "បានបោះបង់ការស្នើសុំប្រធានបទ។ ត្រឡប់ទៅម៉ឺនុយដើមវិញ។ 🙏",
+                        reply_markup=create_main_keyboard()
+                    )
                 return
 
             user = message.from_user
@@ -813,29 +1011,47 @@ class TelegramBotManager:
             auto_enabled = is_user_auto_next(user.id)
             with _polls_lock:
                 poll_info = _active_polls.get(poll_id)
-                if not poll_info:
-                    return
-                if isinstance(poll_info, dict):
-                    correct_option_id = poll_info.get("correct_option_id", 0)
-                    options = poll_info.get("options", [])
-                    explanation = poll_info.get("explanation", "")
-                    cat_key = poll_info.get("cat_key", "general")
-                    diff_key = poll_info.get("diff_key", "medium")
-                    chat_id = poll_info.get("chat_id", user.id)
-                    if auto_enabled and not poll_info.get("auto_sent", False):
-                        poll_info["auto_sent"] = True
-                        should_auto_send = True
+                last_pref = _user_last_quiz_prefs.get(user.id, ("era", "medium"))
+                if poll_info:
+                    if isinstance(poll_info, dict):
+                        correct_option_id = poll_info.get("correct_option_id", 0)
+                        options = poll_info.get("options", [])
+                        explanation = poll_info.get("explanation", "")
+                        cat_key = poll_info.get("cat_key", "general")
+                        diff_key = poll_info.get("diff_key", "medium")
+                        chat_id = poll_info.get("chat_id", user.id)
+                        if auto_enabled and not poll_info.get("auto_sent", False):
+                            poll_info["auto_sent"] = True
+                            should_auto_send = True
+                    else:
+                        correct_option_id = poll_info
+                        options = []
+                        explanation = ""
+                        cat_key = "general"
+                        diff_key = "medium"
+                        chat_id = user.id
+                        should_auto_send = auto_enabled
+
+            # Graceful recovery if user answered an older poll created before a server restart
+            if not poll_info:
+                rec_cat, rec_diff = last_pref
+                _user_cooldowns[user.id] = 0.0
+                if auto_enabled:
+                    _send_quiz_poll_to_chat(user.id, user.id, rec_cat, rec_diff)
                 else:
-                    correct_option_id = poll_info
-                    options = []
-                    explanation = ""
-                    cat_key = "general"
-                    diff_key = "medium"
-                    chat_id = user.id
-                    should_auto_send = auto_enabled
+                    try:
+                        bot.send_message(
+                            user.id,
+                            "👉 សូមចុចប៊ូតុងខាងក្រោមដើម្បីបន្តសំណួរថ្មី៖",
+                            reply_markup=create_navigation_keyboard(rec_cat, rec_diff, user.id)
+                        )
+                    except Exception:
+                        pass
+                return
 
             is_correct = (chosen_option == correct_option_id)
-            new_played, new_score = db.update_user_score(user.id, is_correct)
+            # Zero-latency optimistic score update + background Google Sheets persistence
+            new_played, new_score = db.predict_and_queue_score_update(user.id, is_correct)
             logger.info(
                 f"User {user.id} ({user.first_name}) answered poll {poll_id}: "
                 f"Correct={is_correct} | TotalPlayed={new_played} | Score={new_score} | AutoNext={should_auto_send}"
@@ -869,18 +1085,18 @@ class TelegramBotManager:
                     f"👉 *ចុចប៊ូតុងខាងក្រោមដើម្បីបន្ត ឬបើក Auto៖*"
                 )
                 try:
-                    bot.send_message(target_chat_id, feedback_msg, reply_markup=nav_keyboard, parse_mode="Markdown")
+                    _safe_send_message(bot, target_chat_id, feedback_msg, reply_markup=nav_keyboard, parse_mode="Markdown")
                 except Exception:
                     try:
-                        bot.send_message(user.id, feedback_msg, reply_markup=nav_keyboard, parse_mode="Markdown")
+                        _safe_send_message(bot, user.id, feedback_msg, reply_markup=nav_keyboard, parse_mode="Markdown")
                     except Exception as e:
                         logger.debug(f"Could not send compact feedback to {user.id}: {e}")
                 return
 
             # When User answers WRONG: briefly reveal the correct answer & explanation so they learn
             raw_correct_text = options[correct_option_id] if options and correct_option_id < len(options) else "ជម្រើសត្រឹមត្រូវ"
-            correct_text = ai_service.sanitize_khmer_text(raw_correct_text)
-            sanitized_exp = ai_service.sanitize_khmer_text(explanation)
+            correct_text = escape_markdown(ai_service.sanitize_khmer_text(raw_correct_text))
+            sanitized_exp = escape_markdown(ai_service.sanitize_khmer_text(explanation))
             explanation_text = f"\n💡 *ការពន្យល់៖* {sanitized_exp}" if sanitized_exp else ""
 
             if should_auto_send:
@@ -893,14 +1109,14 @@ class TelegramBotManager:
                     f"⭐ ពិន្ទុសរុប៖ *{new_score}* ពិន្ទុ  |  ⏳ _កំពុងបន្តទៅសំណួរបន្ទាប់..._"
                 )
                 try:
-                    bot.send_message(target_chat_id, feedback_msg, parse_mode="Markdown")
+                    _safe_send_message(bot, target_chat_id, feedback_msg, parse_mode="Markdown")
                 except Exception:
                     try:
-                        bot.send_message(user.id, feedback_msg, parse_mode="Markdown")
+                        _safe_send_message(bot, user.id, feedback_msg, parse_mode="Markdown")
                     except Exception as e:
                         logger.debug(f"Could not send wrong-answer feedback to {user.id}: {e}")
 
-                time.sleep(1.5)
+                time.sleep(1.0)
                 _send_quiz_poll_to_chat(target_chat_id, user.id, cat_key, diff_key, score=new_score)
             else:
                 nav_keyboard = create_navigation_keyboard(cat_key, diff_key, user.id)
@@ -914,10 +1130,10 @@ class TelegramBotManager:
                     f"👉 *សូមចុចប៊ូតុងខាងក្រោមដើម្បីបន្ត ឬប្តូរប្រធានបទ៖*"
                 )
                 try:
-                    bot.send_message(target_chat_id, feedback_msg, reply_markup=nav_keyboard, parse_mode="Markdown")
+                    _safe_send_message(bot, target_chat_id, feedback_msg, reply_markup=nav_keyboard, parse_mode="Markdown")
                 except Exception:
                     try:
-                        bot.send_message(user.id, feedback_msg, reply_markup=nav_keyboard, parse_mode="Markdown")
+                        _safe_send_message(bot, user.id, feedback_msg, reply_markup=nav_keyboard, parse_mode="Markdown")
                     except Exception as e:
                         logger.debug(f"Could not send answer feedback to {user.id}: {e}")
 
@@ -998,7 +1214,7 @@ class TelegramBotManager:
         except Exception as e:
             logger.warning(f"Could not reload ai_service: {e}")
 
-        with _polls_lock:
+        with _prefetch_lock:
             _prefetched_quizzes.clear()
             _prefetch_in_progress.clear()
 
@@ -1018,7 +1234,7 @@ class TelegramBotManager:
             if not uid:
                 continue
             try:
-                self.bot.send_message(uid, text, parse_mode="Markdown")
+                _safe_send_message(self.bot, uid, text, parse_mode="Markdown")
                 sent_count += 1
                 time.sleep(0.05)  # gentle rate limit
             except ApiTelegramException as ex:
@@ -1062,16 +1278,19 @@ class TelegramBotManager:
                     explanation=quiz["explanation"],
                     is_anonymous=False
                 )
-                with _polls_lock:
-                    _active_polls[poll_msg.poll.id] = {
+                _register_active_poll(
+                    poll_msg.poll.id,
+                    {
                         "correct_option_id": quiz["correct_option_id"],
                         "options": quiz["options"],
                         "question": quiz["question"],
                         "explanation": quiz["explanation"],
                         "cat_key": cat_key,
                         "diff_key": diff_key,
-                        "chat_id": uid
+                        "chat_id": uid,
+                        "auto_sent": False
                     }
+                )
                 sent_count += 1
                 time.sleep(0.05)
             except ApiTelegramException as ex:

@@ -6,6 +6,7 @@ APScheduler for automated quiz broadcasting, and Google Sheets synchronization.
 
 import os
 import sys
+import hmac
 import time
 import logging
 from datetime import datetime
@@ -14,13 +15,17 @@ from typing import Optional
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
-from apscheduler.schedulers.background import BackgroundScheduler
-from apscheduler.triggers.interval import IntervalTrigger
 
 # Local application services
 from db_service import db
 import ai_service
 from bot_service import bot_manager, build_leaderboard_text
+from runtime_service import (
+    SystemRuntime,
+    get_runtime,
+    check_login_lockout,
+    record_login_attempt,
+)
 
 # Load environment configuration
 load_dotenv()
@@ -51,96 +56,27 @@ ALL_QUIZ_CATEGORIES = [
 
 
 # ==============================================================
-# SCHEDULER & BACKGROUND RUNTIME MANAGER (Streamlit Singleton)
+# SCHEDULER & BACKGROUND RUNTIME MANAGER (Process-Wide Singleton)
 # ==============================================================
-
-class SystemRuntime:
-    """Persistent singleton holding the APScheduler and coordinating background jobs."""
-
-    def __init__(self):
-        self.scheduler: BackgroundScheduler = BackgroundScheduler(daemon=True)
-        self.scheduler_running = False
-        self.last_auto_broadcast_time: Optional[datetime] = None
-        self.last_auto_broadcast_status: str = "មិនទាន់ដំណើរការ"
-        self._init_scheduler()
-
-    def _init_scheduler(self):
-        """Initialize APScheduler and register the auto-quiz job."""
-        if not self.scheduler.running:
-            self.scheduler.start()
-            self.scheduler_running = True
-            logger.info("APScheduler initialized and started in background.")
-
-        # Sync schedule from database settings
-        self.sync_schedule_from_db()
-
-    def auto_quiz_job(self):
-        """Job executed by APScheduler to broadcast quizzes automatically."""
-        logger.info("APScheduler triggered auto_quiz_job...")
-        enabled_str = db.get_setting("AUTO_QUIZ_ENABLED", "false").lower()
-        if enabled_str not in ("true", "1", "yes"):
-            logger.info("Auto quiz is disabled in settings. Skipping broadcast.")
-            self.last_auto_broadcast_status = f"ផ្អាក (Disabled) នៅម៉ោង {datetime.now().strftime('%H:%M:%S')}"
-            return
-
-        category = db.get_setting("AUTO_QUIZ_CATEGORY", "📚 ចំណេះដឹងទូទៅ")
-        result = bot_manager.broadcast_quiz(category=category, difficulty="🟡 មធ្យម")
-        self.last_auto_broadcast_time = datetime.now()
-        self.last_auto_broadcast_status = (
-            f"បានផ្ញើទៅ {result.get('sent', 0)} នាក់ (បរាជ័យ {result.get('failed', 0)} នាក់) នៅ "
-            f"{self.last_auto_broadcast_time.strftime('%Y-%m-%d %H:%M:%S')}"
-        )
-        logger.info(f"Auto quiz broadcast completed: {self.last_auto_broadcast_status}")
-
-    def sync_schedule_from_db(self):
-        """Read settings from Google Sheets and reconfigure the APScheduler job."""
-        try:
-            enabled_str = db.get_setting("AUTO_QUIZ_ENABLED", "false").lower()
-            enabled = enabled_str in ("true", "1", "yes")
-
-            interval_str = db.get_setting("AUTO_QUIZ_INTERVAL_HOURS", "2")
-            try:
-                interval_hours = float(interval_str)
-                if interval_hours <= 0:
-                    interval_hours = 2.0
-            except ValueError:
-                interval_hours = 2.0
-
-            # Remove existing job if present
-            job_id = "auto_quiz_broadcast"
-            if self.scheduler.get_job(job_id):
-                self.scheduler.remove_job(job_id)
-
-            if enabled and bot_manager.is_running:
-                self.scheduler.add_job(
-                    self.auto_quiz_job,
-                    trigger=IntervalTrigger(hours=interval_hours),
-                    id=job_id,
-                    name="Auto Khmer Quiz Broadcast",
-                    replace_existing=True
-                )
-                logger.info(f"APScheduler configured: Every {interval_hours} hour(s) [Active]")
-            else:
-                logger.info("APScheduler auto quiz broadcast job is currently paused/disabled.")
-
-        except Exception as e:
-            logger.error(f"Error configuring scheduler job: {e}")
 
 
 @st.cache_resource
 def get_system_runtime() -> SystemRuntime:
-    """Streamlit cache_resource ensures the bot and scheduler initialize once and persist."""
-    logger.info("Instantiating Streamlit cached SystemRuntime singleton...")
-    runtime = SystemRuntime()
+    """Ensure the shared process-wide SystemRuntime & Bot initialize once."""
+    runtime = get_runtime()
 
-    # Automatically attempt to start bot on application launch if token is set
-    token = bot_manager.get_token()
-    if token:
-        success, msg = bot_manager.start()
-        logger.info(f"Initial Bot startup: {success} ({msg})")
-        runtime.sync_schedule_from_db()
-    else:
-        logger.warning("No TELEGRAM_BOT_TOKEN found on initial startup.")
+    if os.getenv("DISABLE_AUTO_BOT_START", "").strip() == "1":
+        logger.info("DISABLE_AUTO_BOT_START=1 set; skipping automatic Bot polling startup.")
+        return runtime
+
+    if not bot_manager.is_running:
+        token = bot_manager.get_token()
+        if token:
+            success, msg = bot_manager.start()
+            logger.info(f"Initial Bot startup: {success} ({msg})")
+            runtime.sync_schedule_from_db()
+        else:
+            logger.warning("No TELEGRAM_BOT_TOKEN found on initial startup.")
 
     return runtime
 
@@ -409,14 +345,26 @@ def render_login_screen():
         """, unsafe_allow_html=True)
         st.markdown("<br>", unsafe_allow_html=True)
 
-        pwd = st.text_input("🔑 លេខកូដសម្ងាត់ (Admin Password)", type="password", key="login_pwd")
-        if st.button("🚪 ចូលប្រព័ន្ធ (Login)", use_container_width=True, type="primary"):
-            if pwd == ADMIN_PASSWORD:
+        is_locked, wait_sec = check_login_lockout()
+        if is_locked:
+            st.warning(f"⏳ ផ្អាកបណ្តោះអាសន្នដោយសារវាយលេខកូដខុសច្រើនដង! សូមរង់ចាំ {wait_sec} វិនាទីសិន។")
+
+        pwd = st.text_input("🔑 លេខកូដសម្ងាត់ (Admin Password)", type="password", key="login_pwd", disabled=is_locked)
+        if st.button("🚪 ចូលប្រព័ន្ធ (Login)", width="stretch", type="primary", disabled=is_locked):
+            is_locked_now, wait_now = check_login_lockout()
+            if is_locked_now:
+                st.warning(f"⏳ សូមរង់ចាំ {wait_now} វិនាទីសិន មុននឹងព្យាយាមម្តងទៀត។")
+            elif hmac.compare_digest(pwd.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
+                record_login_attempt(success=True)
                 st.session_state.authenticated = True
                 st.success("ចូលប្រព័ន្ធបានជោគជ័យ! 🎉")
                 st.rerun()
             else:
-                st.error("❌ លេខកូដសម្ងាត់មិនត្រឹមត្រូវឡើយ! សូមព្យាយាមម្តងទៀត។")
+                rem_attempts, locked_for = record_login_attempt(success=False)
+                if locked_for > 0:
+                    st.error(f"🔒 វាយខុសលើសកំណត់! ប្រព័ន្ធផ្អាកការចូលរយៈពេល {locked_for} វិនាទី។")
+                else:
+                    st.error(f"❌ លេខកូដសម្ងាត់មិនត្រឹមត្រូវឡើយ! (នៅសល់ឱកាស {rem_attempts} ដងទៀត)")
 
 if not st.session_state.authenticated:
     render_login_screen()
@@ -454,7 +402,7 @@ with st.sidebar:
     # Bot Control Actions
     col_sb1, col_sb2 = st.columns(2)
     with col_sb1:
-        if st.button("▶️ ចាប់ផ្តើម", disabled=bot_is_online, use_container_width=True):
+        if st.button("▶️ ចាប់ផ្តើម", disabled=bot_is_online, width="stretch"):
             with st.spinner("កំពុងចាប់ផ្តើម Bot..."):
                 ok, msg = bot_manager.start()
                 runtime.sync_schedule_from_db()
@@ -465,7 +413,7 @@ with st.sidebar:
                 time.sleep(1)
                 st.rerun()
     with col_sb2:
-        if st.button("⏹️ បញ្ឈប់", disabled=not bot_is_online, use_container_width=True):
+        if st.button("⏹️ បញ្ឈប់", disabled=not bot_is_online, width="stretch"):
             with st.spinner("កំពុងបញ្ឈប់ Bot..."):
                 bot_manager.stop()
                 runtime.sync_schedule_from_db()
@@ -474,7 +422,7 @@ with st.sidebar:
                 st.rerun()
 
     # Restart Bot Button
-    if st.button("🔄 Restart / Reload Bot", use_container_width=True, type="secondary"):
+    if st.button("🔄 Restart / Reload Bot", width="stretch", type="secondary"):
         with st.spinner("កំពុងដំណើរការ Bot ឡើងវិញ..."):
             ok, msg = bot_manager.restart()
             runtime.sync_schedule_from_db()
@@ -496,12 +444,12 @@ with st.sidebar:
         st.markdown("🔴 **Google Sheets:** មិនទាន់ភ្ជាប់")
         if db.connection_error:
             st.caption(f"កំហុស: {db.connection_error}")
-        if st.button("🔌 ព្យាយាមភ្ជាប់ឡើងវិញ", use_container_width=True):
+        if st.button("🔌 ព្យាយាមភ្ជាប់ឡើងវិញ", width="stretch"):
             db.connect()
             st.rerun()
 
     # Model in use badge
-    current_model = db.get_setting("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    current_model = db.get_setting("GEMINI_MODEL", "gemini-3.5-flash")
     st.markdown(f"🧠 **AI Model:** `{current_model}`")
 
     # Upload credentials.json shortcut if missing
@@ -517,7 +465,7 @@ with st.sidebar:
             st.rerun()
 
     st.markdown("---")
-    if st.button("🔒 ចាកចេញ (Logout)", use_container_width=True):
+    if st.button("🔒 ចាកចេញ (Logout)", width="stretch"):
         st.session_state.authenticated = False
         st.rerun()
 
@@ -634,23 +582,25 @@ with tab_settings:
     current_settings = db.get_all_settings()
     current_bot_token = current_settings.get("TELEGRAM_BOT_TOKEN", os.getenv("TELEGRAM_BOT_TOKEN", ""))
     current_gemini_key = current_settings.get("GEMINI_API_KEY", os.getenv("GEMINI_API_KEY", ""))
-    current_model = current_settings.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    current_model = current_settings.get("GEMINI_MODEL", "gemini-3.5-flash")
 
     MODEL_OPTIONS = [
-        "gemini-3.5-flash-lite",
         "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
         "gemini-3.1-pro-preview",
-        "gemini-pro-latest",
-        "gemini-3.8-flash"
+        "gemini-pro-latest"
     ]
     model_idx = MODEL_OPTIONS.index(current_model) if current_model in MODEL_OPTIONS else 0
 
     MODEL_LABELS = {
-        "gemini-3.5-flash-lite": "gemini-3.5-flash-lite — ⚡ Ultra-Fast (~1s) ណែនាំខ្ពស់បំផុត (ឆ្លើយតបលឿន & ភាសាខ្មែរសុទ្ធ)",
-        "gemini-3.5-flash": "gemini-3.5-flash — 🌟 Standard Flash (សំណួរពិបាកស៊ីជម្រៅ)",
-        "gemini-3.1-pro-preview": "gemini-3.1-pro-preview — 👑 Flagship Pro (ខ្លាំងបំផុត [ត្រូវការ Paid/Billing Key])",
-        "gemini-pro-latest": "gemini-pro-latest — ⚡ Latest Pro Model",
-        "gemini-3.8-flash": "gemini-3.8-flash — 🚀 Flash 3.8 (Advanced Reasoning)"
+        "gemini-3.5-flash": "gemini-3.5-flash — 🏆 ស្ដង់ដារប្រឡង + លឿន (~2.5s & ត្រឹមត្រូវខ្ពស់)",
+        "gemini-3.5-flash-lite": "gemini-3.5-flash-lite — 🚀 Ultra-Fast Backup (~1.5s)",
+        "gemini-3.8-flash": "gemini-3.8-flash — 🧠 Deep Reasoning Flash",
+        "gemini-3.7-flash": "gemini-3.7-flash — 🌟 High-Precision Flash",
+        "gemini-3.1-pro-preview": "gemini-3.1-pro-preview — 👑 Flagship Pro (ត្រូវការ Paid/Billing Key)",
+        "gemini-pro-latest": "gemini-pro-latest — ⚡ Latest Pro Model"
     }
 
     with st.form("settings_form"):
@@ -703,16 +653,16 @@ with tab_settings:
         )
     with col_t2:
         st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
-        if st.button("🚀 បង្កើតសំណួរតេស្តភ្លាមៗ", use_container_width=True):
+        if st.button("🚀 បង្កើតសំណួរតេស្តភ្លាមៗ", width="stretch"):
             with st.spinner("AI កំពុងបង្កើតសំណួរ និងផ្ទៀងផ្ទាត់ភាពសុទ្ធនៃភាសាខ្មែរ..."):
                 sample_quiz = ai_service.generate_quiz(category=test_cat, difficulty="🟡 មធ្យម")
                 st.json(sample_quiz)
 
-                has_thai = ai_service.contains_thai_characters(str(sample_quiz))
-                if has_thai:
-                    st.error("❌ ប្រព័ន្ធបានរកឃើញអក្សរថៃ! (នឹងត្រូវបានច្រានចោលដោយស្វ័យប្រវត្តិ)")
+                is_ok, q_reason = ai_service.validate_quiz_quality(sample_quiz)
+                if not is_ok:
+                    st.error(f"❌ សំណួរមិនទាន់ឆ្លងកាត់ Quality Gate ({q_reason})! (នឹងត្រូវបានច្រានចោលដោយស្វ័យប្រវត្តិ)")
                 else:
-                    st.success("✅ គ្មានអក្សរថៃឡើយ! ភាសាខ្មែរសុទ្ធសាធ ១០០% ត្រឹមត្រូវតាមក្បួនខ្នាត។")
+                    st.success("✅ ឆ្លងកាត់ Quality Gate ១០០%! ភាសាខ្មែរសុទ្ធសាធ ត្រឹមត្រូវតាមក្បួនខ្នាត និងមានតុល្យភាពជម្រើស។")
 
 
 # ==============================================================
@@ -758,7 +708,7 @@ with tab_scheduler:
 
         st.markdown("---")
         st.markdown("#### ⚡ តេស្តផ្ញើសំណួរភ្លាមៗ")
-        if st.button("⚡ បង្កើត & ផ្ញើសំណួរទៅគ្រប់គ្នាឥឡូវនេះ (Broadcast Quiz Now)", use_container_width=True, type="secondary"):
+        if st.button("⚡ បង្កើត & ផ្ញើសំណួរទៅគ្រប់គ្នាឥឡូវនេះ (Broadcast Quiz Now)", width="stretch", type="secondary"):
             if not bot_manager.is_running:
                 st.error("សូមបើក Bot ជាមុនសិន មុននឹងផ្ញើសំណួរ!")
             else:
@@ -792,7 +742,7 @@ with tab_leaderboard:
             "Score": "ពិន្ទុសរុប",
             "Total_Played": "ចំនួនឆ្លើយ"
         })
-        st.dataframe(df_display, use_container_width=True, hide_index=True)
+        st.dataframe(df_display, width="stretch", hide_index=True)
 
         # CSV Download Button
         csv_data = df_display.to_csv(index=False).encode('utf-8-sig')
@@ -855,7 +805,7 @@ with tab_fallback_mgr:
             "Option_D": "ជម្រើស D",
             "Correct_Index": "ចម្លើយត្រូវ (Index)"
         })
-        st.dataframe(df_display_fb, use_container_width=True, hide_index=True)
+        st.dataframe(df_display_fb, width="stretch", hide_index=True)
 
         st.markdown("---")
         st.markdown("#### 🗑️ លុបសំណួរ Fallback ចេញពីប្រព័ន្ធ (Delete Fallback Quiz)")
@@ -865,7 +815,7 @@ with tab_fallback_mgr:
             selected_fb_idx = st.selectbox("ជ្រើសរើសសំណួរដែលចង់លុប៖", range(len(fb_options)), format_func=lambda i: fb_options[i], key="sel_del_fb")
         with col_dfb2:
             st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
-            if st.button("🗑️ លុបសំណួរនេះ", type="primary", use_container_width=True, key="btn_del_fb"):
+            if st.button("🗑️ លុបសំណួរនេះ", type="primary", width="stretch", key="btn_del_fb"):
                 target_q = all_fallback[selected_fb_idx].get("Question", "")
                 if db.delete_fallback_quiz(target_q):
                     st.success("បានលុបសំណួរ Fallback ដោយជោគជ័យ! 🎉")
@@ -901,15 +851,48 @@ with tab_fallback_mgr:
 
         submit_fb = st.form_submit_button("💾 រក្សាទុកសំណួរថ្មី", type="primary")
         if submit_fb:
-            if not fb_q.strip() or not fb_a.strip() or not fb_b.strip():
-                st.warning("សូមបំពេញសំណួរ និងជម្រើសឱ្យបានពេញលេញ!")
+            q_clean = fb_q.strip()
+            opts_clean = [fb_a.strip(), fb_b.strip(), fb_c.strip(), fb_d.strip()]
+            exp_clean = fb_exp.strip()
+            combined_fb_text = " ".join([q_clean, *opts_clean, exp_clean])
+
+            if not q_clean or any(not opt for opt in opts_clean):
+                st.warning("⚠️ សូមបំពេញសំណួរ និងជម្រើសទាំង ៤ (A, B, C, D) ឱ្យបានគ្រប់គ្រាន់!")
+            elif len(set(opts_clean)) < 4:
+                st.warning("⚠️ ជម្រើសចម្លើយទាំង ៤ (A, B, C, D) ត្រូវតែខុសគ្នាទាំងអស់ មិនអាចស្ទួនគ្នាបានទេ!")
+            elif len(q_clean) > 300:
+                st.warning(f"⚠️ សំណួរវែងពេក ({len(q_clean)}/300 តួអក្សរ)! Telegram Poll អនុញ្ញាតត្រឹម 300 តួអក្សរប៉ុណ្ណោះ។")
+            elif any(len(opt) > 100 for opt in opts_clean):
+                st.warning("⚠️ ជម្រើសនីមួយៗមិនអាចលើសពី 100 តួអក្សរបានទេ (កំណត់ដោយ Telegram Poll)!")
+            elif len(exp_clean) > 200:
+                st.warning(f"⚠️ ការពន្យល់វែងពេក ({len(exp_clean)}/200 តួអក្សរ)! Telegram Poll អនុញ្ញាតត្រឹម 200 តួអក្សរប៉ុណ្ណោះ។")
+            elif ai_service.contains_foreign_characters(combined_fb_text):
+                st.error("❌ រកឃើញតួអក្សរបរទេស (ថៃ/វៀតណាម/អារ៉ាប់/ចិន)! សូមប្រើប្រាស់តែភាសាខ្មែរសុទ្ធ និងអង់គ្លេសបច្ចេកទេស។")
             else:
-                ok = db.add_fallback_quiz(fb_cat, fb_q, fb_a, fb_b, fb_c, fb_d, fb_correct, fb_exp)
-                if ok:
-                    st.success("បានបញ្ចូលសំណួរថ្មីចូល Google Sheets ដោយជោគជ័យ! 🎉")
-                    st.rerun()
+                q_ok, q_err = ai_service.validate_quiz_quality({
+                    "question": q_clean,
+                    "options": opts_clean,
+                    "correct_option_id": fb_correct,
+                    "explanation": exp_clean or "ចម្លើយនេះជាចម្លើយត្រឹមត្រូវតាមឯកសារផ្លូវការ។",
+                })
+                if not q_ok:
+                    st.warning(f"⚠️ សំណួរមិនទាន់ត្រឹមត្រូវតាមស្តង់ដារ Quality Gate ({q_err})! សូមពិនិត្យអក្ខរាវិរុទ្ធ និងតុល្យភាពជម្រើស។")
                 else:
-                    st.error("មិនអាចបញ្ចូលសំណួរបានទេ សូមពិនិត្យមើលការភ្ជាប់ Google Sheets។")
+                    ok = db.add_fallback_quiz(
+                        fb_cat,
+                        q_clean,
+                        opts_clean[0],
+                        opts_clean[1],
+                        opts_clean[2],
+                        opts_clean[3],
+                        fb_correct,
+                        exp_clean
+                    )
+                    if ok:
+                        st.success("បានបញ្ចូលសំណួរថ្មីចូល Google Sheets ដោយជោគជ័យ! 🎉")
+                        st.rerun()
+                    else:
+                        st.error("មិនអាចបញ្ចូលសំណួរបានទេ (អាចមានសំណួរនេះរួចហើយ ឬមានបញ្ហាការភ្ជាប់ Google Sheets)។")
 
 
 # ==============================================================
@@ -930,7 +913,7 @@ with tab_users_mgr:
             "Total_Played": "ចំនួនឆ្លើយសរុប",
             "Score": "ពិន្ទុសរុប"
         })
-        st.dataframe(df_display_u, use_container_width=True, hide_index=True)
+        st.dataframe(df_display_u, width="stretch", hide_index=True)
 
         st.markdown("---")
         st.markdown("#### 🔍 ស្វែងរក & កែសម្រួលពិន្ទុអ្នកលេង")
@@ -960,7 +943,7 @@ with tab_users_mgr:
             st.markdown("##### 🗑️ សកម្មភាពលុប & កំណត់ឡើងវិញ (User Actions)")
             col_u_act1, col_u_act2 = st.columns(2)
             with col_u_act1:
-                if st.button("🔄 កំណត់ពិន្ទុ User នេះទៅ 0", use_container_width=True, key=f"btn_reset_u_{selected_uid}"):
+                if st.button("🔄 កំណត់ពិន្ទុ User នេះទៅ 0", width="stretch", key=f"btn_reset_u_{selected_uid}"):
                     if db.reset_user_score(int(selected_uid)):
                         st.success(f"បានកំណត់ពិន្ទុ User {selected_uid} ទៅ 0 រួចរាល់! 🎉")
                         time.sleep(1)
@@ -968,7 +951,7 @@ with tab_users_mgr:
                     else:
                         st.error("មិនអាចកំណត់ពិន្ទុបានទេ។")
             with col_u_act2:
-                with st.popover("🗑️ លុបអ្នកលេងនេះចេញ", use_container_width=True):
+                with st.popover("🗑️ លុបអ្នកលេងនេះចេញ", width="stretch"):
                     st.warning(f"តើអ្នកពិតជាចង់លុប User `{selected_uid}` ចេញពី Google Sheets មែនទេ?")
                     confirm_del_u = st.checkbox("ខ្ញុំយល់ព្រមលុប", key=f"chk_del_u_{selected_uid}")
                     if st.button("⚠️ បញ្ជាក់ការលុបអ្នកលេង", type="primary", disabled=not confirm_del_u, key=f"btn_confirm_del_u_{selected_uid}"):
@@ -1035,7 +1018,7 @@ with tab_requests:
             "Topic_Requested": "ប្រធានបទស្នើសុំ (Topic Requested)",
             "Date": "កាលបរិច្ឆេទ (Date)"
         })
-        st.dataframe(df_display_req, use_container_width=True, hide_index=True)
+        st.dataframe(df_display_req, width="stretch", hide_index=True)
 
         col_dl, _ = st.columns([1, 1])
         with col_dl:
@@ -1045,7 +1028,7 @@ with tab_requests:
                 data=csv_req,
                 file_name=f"topic_requests_{datetime.now().strftime('%Y%m%d')}.csv",
                 mime="text/csv",
-                use_container_width=True
+                width="stretch"
             )
 
         st.markdown("---")
@@ -1059,7 +1042,7 @@ with tab_requests:
             selected_req_idx = st.selectbox("ជ្រើសរើសសំណូមពរដែលចង់លុប៖", range(len(req_options)), format_func=lambda i: req_options[i], key="sel_req_del")
         with col_req2:
             st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
-            if st.button("🗑️ លុបសំណូមពរនេះ", type="primary", use_container_width=True, key="btn_del_req_one"):
+            if st.button("🗑️ លុបសំណូមពរនេះ", type="primary", width="stretch", key="btn_del_req_one"):
                 target_r = requests_list[selected_req_idx]
                 ok = db.delete_topic_request(str(target_r.get("User_ID")), str(target_r.get("Topic_Requested")))
                 if ok:

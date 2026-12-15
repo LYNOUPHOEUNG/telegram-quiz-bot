@@ -27,15 +27,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ai_service")
 
-# Priority list of models (Supports flagship Pro and ultra-fast Flash models)
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
+# Priority list of models (Default to Gemini 3.5 Flash: ~2.5s with Fact Anchors; Lite/3.8 as fallbacks)
+DEFAULT_MODEL = "gemini-3.5-flash"
 
 ACTIVE_MODELS = [
-    "gemini-3.5-flash-lite",   # Ultra-fast (~1s), authentic Khmer, zero-Thai stability
-    "gemini-3.5-flash",        # Balanced reasoning model
+    "gemini-3.5-flash",        # Fast (~2.5s) + high exam accuracy with Verified Fact Anchors
+    "gemini-3.5-flash-lite",   # Ultra-fast (~1.5s) fallback
+    "gemini-3.8-flash",        # Deep reasoning fallback
+    "gemini-3.7-flash",        # Secondary Flash fallback
     "gemini-flash-latest",     # Stable endpoint fallback
-    "gemini-3.1-pro-preview",  # Flagship Pro (available if key has paid quota)
-    "gemini-pro-latest"
 ]
 
 # Thread-safe anti-duplication & non-repeating subtopic deck per user
@@ -304,7 +304,13 @@ KHMER_TYPO_CORRECTIONS = {
     "ចំនូន": "ចំនួន",
     "កំុ": "កុំ",
     "សំនួរ": "សំណួរ",
-    "ៃន": "នៃ",
+    "ក្រុមប្រឹក្សធម្មនុញ្ញ": "ក្រុមប្រឹក្សាធម្មនុញ្ញ",
+    "ក្រុមប្រឹក្សារដ្ឋធម្មនុញ្ញ": "ក្រុមប្រឹក្សាធម្មនុញ្ញ",
+    "អាជ្ញាធរធារណៈ": "អាជ្ញាធរសាធារណៈ",
+    "តម្លនៃ": "តម្លៃនៃ",
+    "ប្រុយណេ": "ព្រុយណេ",
+    "ចតុម្មុខ": "ចតុមុខ",
+    "ត្រូវ បាន": "ត្រូវបាន",
 }
 
 # Unicode ranges for foreign non-Khmer, non-ASCII scripts:
@@ -362,9 +368,10 @@ def sanitize_khmer_text(text: str, strip_foreign: bool = True) -> str:
     for thai_w, khmer_w in THAI_TO_KHMER_REPLACEMENTS.items():
         result = result.replace(thai_w, khmer_w)
 
-    # 3. Common Khmer typo corrections
+    # 3. Common Khmer typo corrections (and standalone ៃន -> នៃ without touching នៃន...)
     for typo, correct in KHMER_TYPO_CORRECTIONS.items():
         result = result.replace(typo, correct)
+    result = re.sub(r"(?<![\u1780-\u17A2\u17D2])ៃន", "នៃ", result)
 
     # 4. Strip any unmapped foreign scripts when requested (Thai, Arabic, Persian, Vietnamese, etc.)
     if strip_foreign:
@@ -417,6 +424,120 @@ def validate_quiz_khmer_purity(quiz_data: Dict[str, Any]) -> bool:
 
     return True
 
+
+_STACKED_KHMER_VOWELS_RE = re.compile(
+    r"[\u17B7-\u17C0][\u17B7-\u17C0]|\u17B6\u17B6|[\u17C1-\u17C5][\u17B6-\u17C0]"
+)
+_GLITCH_KHMER_LATIN_RE = re.compile(
+    r"[\u1780-\u17D3][A-Za-z]{2,}[\u1780-\u17D3]|[\u1780-\u17D3][a-z]{3,}|[a-z]{3,}[\u1780-\u17D3]"
+)
+_NON_SHUFFLE_MARKERS = ("ខាងលើ", "ទាំងអស់", "ទាំង ក", "ទាំងក", "ខាងក្រោម", "all of the above")
+
+# Historical/literary double-name aliases that must NOT appear together as competing choices
+_ALIAS_CONFLICT_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("ចន្ទរាជា", "អង្គចន្ទទី១", "អង្គចន្ទទី ១", "ពញាចន្ទ"),
+    ("ក្រមង៉ុយ", "អ៊ូហៅង៉ុយ", "ភិរម្យភាសាអ៊ូ"),
+    ("ព្រះបាទជ័យវរ្ម័នទី៧", "ជ័យវរ្ម័នទី៧"),
+    ("នរោត្តមសីហនុ", "ព្រះបរមរតនកោដ្ឋ"),
+    ("មហិន្ទ្របព៌ត", "ភ្នំគូលែន"),
+)
+
+
+def _has_conflicting_alias_options(options: List[str]) -> bool:
+    """Detect if two distinct options accidentally refer to the same historical figure/place."""
+    compact_opts = [re.sub(r"\s+", "", opt) for opt in options]
+    for group in _ALIAS_CONFLICT_GROUPS:
+        matched_option_indices: Set[int] = set()
+        for idx, opt in enumerate(compact_opts):
+            if any(alias in opt for alias in group):
+                matched_option_indices.add(idx)
+        if len(matched_option_indices) >= 2:
+            return True
+    return False
+
+
+def validate_quiz_quality(quiz_data: Dict[str, Any]) -> Tuple[bool, str]:
+    """
+    Comprehensive Official-Exam Quality Gate for generated and curated quizzes:
+    - Pure Khmer / no foreign scripts
+    - Minimum Khmer character presence in question and explanation
+    - No stacked invalid Khmer vowels or glitched Latin+Khmer joined tokens
+    - No conflicting alias options naming the same person/place in multiple choices
+    - No self-answering question stems (answer leaked verbatim in question)
+    - Strict option length parity to prevent answer-length giveaways
+    """
+    if not validate_quiz_khmer_purity(quiz_data):
+        return False, "foreign_script_or_duplicate_options"
+
+    question = str(quiz_data.get("question", "")).strip()
+    explanation = str(quiz_data.get("explanation", "")).strip()
+    options = [str(opt).strip() for opt in quiz_data.get("options", [])]
+    try:
+        corr_idx = int(quiz_data.get("correct_option_id", -1))
+    except (TypeError, ValueError):
+        return False, "invalid_correct_index"
+
+    if corr_idx not in (0, 1, 2, 3) or len(options) != 4:
+        return False, "invalid_options_structure"
+
+    # Require substantive Khmer text in question & explanation
+    if len(re.findall(r"[\u1780-\u17FF]", question)) < 8:
+        return False, "insufficient_khmer_in_question"
+    if len(re.findall(r"[\u1780-\u17FF]", explanation)) < 10:
+        return False, "insufficient_khmer_in_explanation"
+
+    # Detect malformed Unicode vowel sequences & glitched English/Khmer token merges (e.g. អ្នកនិgetDescription)
+    for label, text_val in [("question", question), ("explanation", explanation)] + [
+        (f"option_{i}", opt) for i, opt in enumerate(options)
+    ]:
+        if _STACKED_KHMER_VOWELS_RE.search(text_val):
+            return False, f"stacked_khmer_vowels_in_{label}"
+        if _GLITCH_KHMER_LATIN_RE.search(text_val):
+            return False, f"glitched_latin_khmer_in_{label}"
+
+    # Reject options where two different choices name the exact same figure/place
+    if _has_conflicting_alias_options(options):
+        return False, "conflicting_alias_options"
+
+    # Detect self-answering questions where core answer text appears verbatim inside the question
+    correct_opt = options[corr_idx]
+    core_answer = re.sub(r"\(.*?\)", "", correct_opt).strip()
+    if len(core_answer) >= 5 and core_answer in question:
+        return False, "self_answering_question"
+
+    # Reject severe length giveaways where the correct option stands out visually
+    distractor_lens = [len(opt) for i, opt in enumerate(options) if i != corr_idx]
+    max_distractor_len = max(distractor_lens) if distractor_lens else 0
+    if len(correct_opt) > 28 and max_distractor_len > 0 and len(correct_opt) > max_distractor_len * 2.0:
+        return False, "extreme_correct_option_length_bias"
+
+    return True, "ok"
+
+
+def shuffle_quiz_options(quiz_data: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Randomize option order (A/B/C/D) while accurately updating correct_option_id.
+    Skips shuffling when options explicitly reference relative positions (e.g. 'ទាំងអស់ខាងលើ').
+    """
+    options = quiz_data.get("options")
+    corr_idx = quiz_data.get("correct_option_id")
+    if not isinstance(options, list) or len(options) != 4 or corr_idx not in (0, 1, 2, 3):
+        return quiz_data
+
+    if any(any(marker in str(opt).lower() for marker in _NON_SHUFFLE_MARKERS) for opt in options):
+        return quiz_data
+
+    indexed = list(enumerate(options))
+    random.shuffle(indexed)
+
+    new_options = [opt for _, opt in indexed]
+    new_corr_idx = next(new_i for new_i, (orig_i, _) in enumerate(indexed) if orig_i == corr_idx)
+
+    updated = dict(quiz_data)
+    updated["options"] = new_options
+    updated["correct_option_id"] = new_corr_idx
+    return updated
+
 def clean_json_response(raw_text: str) -> str:
     """Strip markdown code fences and extraneous text around JSON."""
     text = raw_text.strip()
@@ -433,8 +554,18 @@ def clean_json_response(raw_text: str) -> str:
 
 
 def _save_ai_quiz_to_sheet(quiz_data: Dict[str, Any]):
-    """Save newly generated AI quiz into Google Sheets only if not semantically duplicate."""
+    """Save newly generated AI quiz into Google Sheets only after passing Quality Gate and model trust."""
     try:
+        model_used = str(quiz_data.get("model_used", "")).lower()
+        if "lite" in model_used:
+            logger.debug(f"Skipping Fallback_Quizzes persistence for lightweight model '{model_used}'.")
+            return
+
+        is_valid, reason = validate_quiz_quality(quiz_data)
+        if not is_valid:
+            logger.debug(f"Skipping Fallback_Quizzes persistence; quality check failed ({reason}).")
+            return
+
         options = quiz_data.get("options", [])
         if len(options) != 4:
             return
@@ -495,6 +626,13 @@ def _char_ngrams(text: str, n: int = 3) -> Set[str]:
     return {text[i:i + n] for i in range(len(text) - n + 1)}
 
 
+def _extract_digit_tokens(text: str) -> Tuple[str, ...]:
+    """Normalize Khmer numerals (០-៩) to ASCII digits and extract numeric sequences."""
+    khmer_to_ascii = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
+    normalized = str(text or "").translate(khmer_to_ascii)
+    return tuple(re.findall(r"\d+", normalized))
+
+
 def is_question_duplicate(
     new_question: str,
     new_answer: str,
@@ -502,7 +640,8 @@ def is_question_duplicate(
 ) -> bool:
     """
     Detect exact, paraphrased, or same-concept/same-answer duplicate questions.
-    Prevents asking the same question with slightly reworded phrasing.
+    Prevents asking the same question with slightly reworded phrasing while avoiding
+    false positives when numeric years/counts or distinct royal names differ.
     """
     clean_q = (new_question or "").strip()
     clean_a = (new_answer or "").strip()
@@ -512,6 +651,7 @@ def is_question_duplicate(
     norm_new_q = _normalize_khmer_for_similarity(clean_q)
     norm_new_a = _normalize_khmer_for_similarity(clean_a)
     new_ngrams = _char_ngrams(norm_new_q, 3)
+    new_ans_digits = _extract_digit_tokens(clean_a)
 
     for item in history_items:
         prev_q = str(item.get("q", "")).strip()
@@ -540,21 +680,24 @@ def is_question_duplicate(
         has_both_answers = bool(norm_new_a and prev_a)
         if has_both_answers:
             norm_prev_a = _normalize_khmer_for_similarity(prev_a)
-            if norm_prev_a:
+            prev_ans_digits = _extract_digit_tokens(prev_a)
+            # Distinct numeric values (e.g. 2008 vs 2022, 5 years vs 6 years, King II vs King VII) are distinct answers
+            if new_ans_digits and prev_ans_digits and new_ans_digits != prev_ans_digits:
+                same_or_similar_ans = False
+            elif norm_prev_a:
                 same_or_similar_ans = (norm_new_a == norm_prev_a)
                 if not same_or_similar_ans and len(norm_new_a) >= 4 and len(norm_prev_a) >= 4:
                     ans_ng_new = _char_ngrams(norm_new_a, 3)
                     ans_ng_prev = _char_ngrams(norm_prev_a, 3)
                     ans_union = len(ans_ng_new | ans_ng_prev)
-                    if ans_union > 0 and (len(ans_ng_new & ans_ng_prev) / ans_union) >= 0.50:
+                    if ans_union > 0 and (len(ans_ng_new & ans_ng_prev) / ans_union) >= 0.68:
                         same_or_similar_ans = True
 
         # Same/similar answer + shared topic stem -> same fact tested twice
         if same_or_similar_ans and jaccard >= 0.24:
             return True
 
-        # Distinct answers (e.g. different ASEAN capitals) -> only reject if nearly word-for-word identical
-        # If answers are unavailable (e.g. legacy string history), use strict stem overlap threshold
+        # Distinct answers -> only reject if nearly word-for-word identical
         stem_threshold = 0.86 if has_both_answers else 0.58
         if jaccard >= stem_threshold:
             return True
@@ -691,7 +834,7 @@ def get_fallback_quiz(category: str = "🎲 ចម្រុះ", user_id: Option
         ans_text = _ans_for(selected)
         record_user_question(user_id, q_text, ans_text)
 
-        return {
+        quiz_payload = {
             "question": q_text,
             "options": [
                 selected.get("Option_A", "សៀមរាប"),
@@ -704,12 +847,13 @@ def get_fallback_quiz(category: str = "🎲 ចម្រុះ", user_id: Option
             "is_fallback": True,
             "category": selected.get("Category", category)
         }
+        return shuffle_quiz_options(quiz_payload)
 
     # Safe in-memory fallback
     q_text = "តើប្រាសាទអង្គរវត្តត្រូវបានកសាងឡើងក្នុងរជ្ជកាលព្រះមហាក្សត្រអង្គណា?"
     ans_text = "ព្រះបាទសូរ្យវរ្ម័នទី ២"
     record_user_question(user_id, q_text, ans_text)
-    return {
+    return shuffle_quiz_options({
         "question": q_text,
         "options": [
             "ព្រះបាទជ័យវរ្ម័នទី ៧",
@@ -721,22 +865,28 @@ def get_fallback_quiz(category: str = "🎲 ចម្រុះ", user_id: Option
         "explanation": "ប្រាសាទអង្គរវត្តត្រូវបានកសាងឡើងនៅដើមសតវត្សរ៍ទី ១២ ដោយព្រះបាទសូរ្យវរ្ម័នទី ២ ដើម្បីឧទ្ទិសថ្វាយព្រះវិស្ណុ។",
         "is_fallback": True,
         "category": "🗿 ប្រវត្តិសាស្ត្រខ្មែរ"
-    }
+    })
 
 
 def call_gemini_api(model_name: str, api_key: str, prompt: str) -> Optional[str]:
-    """Execute direct HTTPS POST to Gemini REST API with fast 7.0s timeout and JSON mode."""
+    """Execute direct HTTPS POST to Gemini REST API with low 0.25 temperature for official-exam accuracy."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+    gen_config: Dict[str, Any] = {
+        "responseMimeType": "application/json",
+        "temperature": 0.25,
+        "maxOutputTokens": 750
+    }
+    # Disable thinking overhead on Flash models so Gemini 3.8/3.7/3.5 Flash answer cleanly in ~2-7s
+    if "flash" in model_name.lower() and "lite" not in model_name.lower():
+        gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "temperature": 0.9,
-            "maxOutputTokens": 700
-        }
+        "generationConfig": gen_config
     }
+    req_timeout = 10.0 if ("flash" in model_name.lower() and "lite" not in model_name.lower()) else 6.0
     try:
-        response = requests.post(url, json=payload, timeout=7.0)
+        response = requests.post(url, json=payload, timeout=req_timeout)
         if response.status_code == 200:
             data = response.json()
             candidates = data.get("candidates", [])
@@ -749,10 +899,44 @@ def call_gemini_api(model_name: str, api_key: str, prompt: str) -> Optional[str]
         else:
             logger.warning(f"Gemini API model {model_name} returned status {response.status_code}: {response.text[:120]}")
     except requests.exceptions.Timeout:
-        logger.warning(f"Model {model_name} call timed out (>7.0s). Fast-cascading...")
+        logger.warning(f"Model {model_name} call timed out (>{req_timeout:.1f}s). Fast-cascading...")
     except Exception as ex:
         logger.warning(f"Model {model_name} error: {ex}")
     return None
+
+
+# Verified Official Exam Fact Anchors to prevent legal/historical hallucinations
+EXAM_REFERENCE_FACTS: Dict[str, str] = {
+    "🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)": (
+        "- ស.ភ.រ (ERA)៖ បង្កើតឆ្នាំ១៩១៤ ('សាលាក្រមការ'), ប្តូរឈ្មោះឆ្នាំ១៩៥៦, ស្ថិតក្រោមក្រសួងមុខងារសាធារណៈ។ ក្រមការត្រូវមានបរិញ្ញាបត្ររង/បាក់ឌុប+២ ឡើង។\n"
+        "- សហលក្ខន្តិកៈមន្ត្រីរាជការ (ឆ្នាំ១៩៩៤)៖ មាត្រា៦ ចែកជា ៣ ប្រភេទ (ក ឧត្តម/ជាន់ខ្ពស់, ខ មធ្យម/ក្រមការ, គ ក្រោម); ស្ថានភាព ៣ (កំពុងបម្រើការ, ក្រៅក្របខណ្ឌដើម, ទំនេរគ្មានបៀវត្ស — ទំនេរគ្មានបៀវត្សមិនគិតអតីតភាពទេ); មាត្រា៤០ វិន័យថ្នាក់ទី១ (ស្តីបន្ទោស, ស្តីបន្ទោសមានចំណារក្នុងសំណុំលិខិត, ផ្លាស់ដោយបង្ខំ, លុបឈ្មោះឡើងថ្នាក់) និងថ្នាក់ទី២ (ស្តីបន្ទោសជាទម្ងន់, ទំនេរគ្មានបៀវត្ស<=១ឆ្នាំ, បន្ថយថ្នាក់, បណ្តេញចេញ); និវត្តន៍អាយុ ៦០ឆ្នាំ + អតីតភាព >=២០ឆ្នាំ (ឬ ៣០ឆ្នាំមុនអាយុ)។\n"
+        "- រដ្ឋធម្មនុញ្ញ៖ មាត្រា៧ ព្រះមហាក្សត្រគ្រងរាជ្យតែមិនកាន់អំណាច; មាត្រា៧៨ រដ្ឋសភាអាណត្តិ ៥ឆ្នាំ; មាត្រា១០២ ព្រឹទ្ធសភាអាណត្តិ ៦ឆ្នាំ; មាត្រា១១៣ ព្រឹទ្ធសភាពិនិត្យច្បាប់យ៉ាងយូរ ១ខែ (បន្ទាន់ ៥ថ្ងៃ), រដ្ឋសភាពិនិត្យឡើងវិញក្រោយ ១ខែ (ថវិកា ១០ថ្ងៃ, បន្ទាន់ ២ថ្ងៃ) អនុម័តលើកទី២ ដោយមតិភាគច្រើនដាច់ខាត; មាត្រា១១៨ គណៈរដ្ឋមន្ត្រីជារាជរដ្ឋាភិបាល; ក្រុមប្រឹក្សាធម្មនុញ្ញមានសមាជិក ៩រូប អាណត្តិ ៩ឆ្នាំ។\n"
+        "- ឋានានុក្រមគតិយុត្ត៖ រដ្ឋធម្មនុញ្ញ > ច្បាប់/ព្រះរាជក្រម > ព្រះរាជក្រឹត្យ > អនុក្រឹត្យ (នាយករដ្ឋមន្ត្រី) > ប្រកាស (រដ្ឋមន្ត្រី) > ដីកា។\n"
+        "- យុទ្ធសាស្ត្របញ្ចកោណ ដំណាក់កាលទី១៖ ស្នូល 'កែទម្រង់ និងពង្រឹងអភិបាលកិច្ច'; បាវចនា ៥ 'កំណើន ការងារ សមធម៌ ប្រសិទ្ធភាព ចីរភាព'; អាទិភាព ៥ 'មនុស្ស ផ្លូវ ទឹក ភ្លើង បច្ចេកវិទ្យា'។\n"
+        "- ហិរញ្ញវត្ថុសាធារណៈ៖ ឆ្នាំថវិកា ១មករា–៣១ធ្នូ; អាណាប័ក (បញ្ជាចំណាយ) និងគណនេយ្យករសាធារណៈ (បើក/កាន់លុយ) មានវិសមិតភាពនឹងគ្នា។"
+    ),
+    "⚖️ ច្បាប់ និងរដ្ឋបាល": (
+        "- រដ្ឋធម្មនុញ្ញឆ្នាំ១៩៩៣ (ប្រកាស ២៤ កញ្ញា ១៩៩៣)៖ របបរាជាធិបតេយ្យអាស្រ័យរដ្ឋធម្មនុញ្ញ; សិទ្ធិបោះឆ្នោតអាយុ >=១៨ឆ្នាំ, ឈរឈ្មោះតំណាងរាស្ត្រ >=២៥ឆ្នាំ, ព្រឹទ្ធសមាជិក >=៤០ឆ្នាំ។\n"
+        "- ច្បាប់ការងារ៖ មាត្រា១៦៦ ឈប់សម្រាកប្រចាំឆ្នាំ ១,៥ថ្ងៃ/ខែ = ១៨ថ្ងៃ/ឆ្នាំ; មាត្រា១៨២ សម្រាកលំហែមាតុភាព ៩០ថ្ងៃ (បៀវត្ស ៥០%); ម៉ោងធ្វើការស្តង់ដារ ៨ម៉ោង/ថ្ងៃ ឬ ៤៨ម៉ោង/សប្តាហ៍។\n"
+        "- ក្រមព្រហ្មទណ្ឌ៖ បទល្មើសមាន ៣ ប្រភេទ (បទឧក្រិដ្ឋ, បទមជ្ឈិម, បទលហុ)។\n"
+        "- ច្បាប់ចរាចរណ៍ផ្លូវគោក៖ អត្រាជាតិស្រវឹងពិន័យចាប់ពី ០,២៥ mg/L ខ្យល់ (០,៥០ g/L ឈាម)។"
+    ),
+    "🗿 ប្រវត្តិសាស្ត្រខ្មែរ": (
+        "- សម័យបុរេអង្គរ-អង្គរ៖ ហ្វូណន (ហ៊ុនទៀន-លីវយី, អូរកែវ); ចេនឡា (ឦសានវរ្ម័នទី១, សំបូរព្រៃគុក); ជ័យវរ្ម័នទី២ (ឯករាជ្យពីជ្វា ឆ្នាំ៨០២, ភ្នំគូលែន/មហិន្ទ្របព៌ត); យសោវរ្ម័នទី១ (ភ្នំបាខែង/យសោធរបុរៈ); សូរ្យវរ្ម័នទី២ (អង្គរវត្ត); ជ័យវរ្ម័នទី៧ (អង្គរធំ, បាយ័ន, មន្ទីរពេទ្យ១០២, ធម្មសាលា១២១, ឥន្ទ្រទេវី)។\n"
+        "- សម័យក្រោយអង្គរ-ទំនើប៖ ពញាយ៉ាតប្តូរមក 'ចតុមុខ' ឆ្នាំ១៤៣៤; សម័យលង្វែក ព្រះបាទអង្គចន្ទទី១/ចន្ទរាជា ១៥២៨ (ហាមដាក់ អង្គចន្ទទី១ និង ចន្ទរាជា ជាជម្រើសប្រជែងគ្នាព្រោះជាស្ដេចតែមួយអង្គ!); ឧដុង្គ (ជ័យជេដ្ឋាទី២ ១៦២០); អាណាព្យាបាលបារាំង ១១ សីហា ១៨៦៣; ឯករាជ្យ ៩ វិច្ឆិកា ១៩៥៣; កិច្ចព្រមព្រៀងប៉ារីស ២៣ តុលា ១៩៩១។"
+    ),
+    "📖 អក្សរសាស្ត្រ និងវប្បធម៌": (
+        "- ស្នាដៃអក្សរសិល្ប៍៖ 'ទុំទាវ' (ព្រះភិក្ខុសោម ១៩១៥); 'សូផាត' (រីម គីន ១៩៣៨); 'កុលាបប៉ៃលិន' (ញ៉ុក ថែម ១៩៤៣); 'ផ្កាស្រពោន' (នូ ហាច ១៩៤៧); 'ភូមិតិរច្ឆាន' (ឌឹក គាម និង ឌឿក អំ ១៩៧១); កវីក្រមង៉ុយ (អ៊ូ ហៅ ង៉ុយ ១៨៦៥–១៩៣៦ — ជាមនុស្សតែម្នាក់ ហាមដាក់ទាំងពីរជាជម្រើសប្រជែងគ្នា)។\n"
+        "- UNESCO៖ អង្គរ (១៩៩២), របាំព្រះរាជទ្រព្យ (៧ វិច្ឆិកា ២០០៣), ល្ខោនស្បែកធំ (២៥ វិច្ឆិកា ២០០៥), ព្រះវិហារ (៧ កក្កដា ២០០៨), ល្បែងទាញព្រ័ត្រ (២ ធ្នូ ២០១៥), ចាប៉ីដងវែង (៣០ វិច្ឆិកា ២០១៦), សំបូរព្រៃគុក (៨ កក្កដា ២០១៧), ល្ខោនខោល (២៨ វិច្ឆិកា ២០១៨), គុនល្បុក្កតោ (២៩ វិច្ឆិកា ២០២២), កោះកេរ (១៧ កញ្ញា ២០២៣)។"
+    ),
+}
+
+EXAM_QUESTION_FORMATS = (
+    "វិភាគមាត្រាច្បាប់ ឬគោលការណ៍ជាក់លាក់ (ឧ. 'យោងតាមមាត្រា...', 'ស្របតាមច្បាប់...')",
+    "សំណួរករណីសិក្សា ឬស្ថានភាពជាក់ស្តែង (Case Scenario: លើកឧទាហរណ៍ស្ថានភាពមន្ត្រី/ពលរដ្ឋ/ប្រវត្តិសាស្ត្រ ឱ្យអ្នកលេងវិភាគរកចម្លើយត្រូវ)",
+    "សំណួរកំណត់ករណីលើកលែង ឬភាពខុសគ្នា (Contrast/Exclusion: 'ខាងក្រោមនេះសុទ្ធតែជា... លើកលែងតែចំណុចណាមួយ?')",
+    "សំណួរប្រៀបធៀបតួនាទី សមត្ថកិច្ច ឬអក្ខរាវិរុទ្ធតាមស្តង់ដារប្រឡងជាតិ",
+)
 
 
 def _build_quiz_prompt(
@@ -762,13 +946,29 @@ def _build_quiz_prompt(
     chosen_subtopic: Optional[str],
     history_items: List[Dict[str, str]]
 ) -> str:
-    """Build strict Khmer prompt with fresh subtopic directive and broad duplicate exclusions."""
+    """Build official Cambodian civil-service / national exam standard Khmer prompt with verified fact anchors."""
     subtopic_directive = ""
     if chosen_subtopic:
         subtopic_directive = (
-            f"\n🎯 ប្រធានបទរងជាក់លាក់ដែលត្រូវផ្ដោតលើកនេះ (Specific Sub-Topic Focus)៖ «{chosen_subtopic}»\n"
-            f"(សូមបង្កើតសំណួរថ្មីប្លែក ទំនង និងទាក់ទងនឹងប្រធានបទរងនេះផ្ទាល់ មិនឱ្យជាន់សំណួរ ឬចម្លើយចាស់ឡើយ)\n"
+            f"\n🎯 ប្រធានបទរងជាក់លាក់ (Exam Sub-Topic Focus)៖ «{chosen_subtopic}»\n"
+            f"(សូមតាក់តែងសំណួរឱ្យត្រូវនឹងប្រធានបទរងនេះដោយផ្ទាល់ មិនឱ្យជាន់សំណួរ ឬចម្លើយចាស់ឡើយ)\n"
         )
+
+    exam_format = random.choice(EXAM_QUESTION_FORMATS)
+    fact_anchor = EXAM_REFERENCE_FACTS.get(
+        category,
+        EXAM_REFERENCE_FACTS.get("🎓 ត្រៀមមន្ត្រីក្រមការ (ភូមិន្ទរដ្ឋបាល)", "")
+        if category in ("🎲 សំណួរចម្រុះ", "🎲 ចម្រុះ")
+        else ""
+    )
+    if category == "⚖️ ច្បាប់":
+        fact_anchor = EXAM_REFERENCE_FACTS["⚖️ ច្បាប់ និងរដ្ឋបាល"]
+
+    fact_block = (
+        f"\n📚 ឯកសារយោងការពិតផ្លូវការ (VERIFIED EXAM FACTS — ហាមបង្កើតតួលេខ/មាត្រាខុសពីការពិតនេះ)៖\n{fact_anchor}\n"
+        if fact_anchor
+        else ""
+    )
 
     exclusion_text = ""
     if history_items:
@@ -787,36 +987,36 @@ def _build_quiz_prompt(
             f"{formatted_q}\n{ans_block}"
         )
 
-    return f"""អ្នកគឺជាសាស្ត្រាចារ្យ និងជាអ្នកជំនាញបង្កើតវិញ្ញាសាតេស្តសមត្ថភាពកម្រិតជាតិប្រចាំប្រទេសកម្ពុជា។
-សូមបង្កើតសំណួរពហុជ្រើសរើស (Multiple Choice Quiz) ដ៏មានគុណភាពខ្ពស់ ទំនងត្រឹមត្រូវ ១ សំណួរ តាមលក្ខខណ្ឌដូចខាងក្រោម៖
+    return f"""អ្នកគឺជាសមាជិកគណៈកម្មការតាក់តែងវិញ្ញាសាប្រឡងកម្រិតជាតិ (សាលាភូមិន្ទរដ្ឋបាល, ក្រសួងមុខងារសាធារណៈ និងក្រសួងអប់រំ យុវជន និងកីឡា) នៃព្រះរាជាណាចក្រកម្ពុជា។
+សូមតាក់តែងសំណួរពហុជ្រើសរើស **ស្ដង់ដារនៃការប្រឡងផ្លូវការ (Official Exam Standard)** ដ៏ស៊ីជម្រៅ ច្បាស់លាស់ និងត្រឹមត្រូវបំផុត ១ សំណួរ៖
 
 - ប្រធានបទ / Category: {category} ({category_detail})
-- កម្រិតពិបាក / Difficulty: {difficulty_label}
-{subtopic_directive}
-
-🛑 បម្រាមភាសា និងអក្ខរាវិរុទ្ធដាច់ខាត (STRICT KHMER RULES):
-1. ត្រូវប្រើប្រាស់ភាសាខ្មែរសុទ្ធសាធ ១០០% តាមក្បួនអក្ខរាវិរុទ្ធវចនានុក្រមសម្តេចព្រះសង្ឃរាជ ជួន ណាត។
-2. 🛑 ហាមដាច់ខាតមិនឱ្យមានលាយអក្សរបរទេស (NO FOREIGN SCRIPTS):
-   - ហាមដាច់ខាតមិនឱ្យមានអក្សរថៃ (Thai Unicode: U+0E00-U+0E7F) អក្សរវៀតណាម (ដូចជា nền, đường, ề, ơ, ư, đ) ឬអក្សរអារ៉ាប់/ភឺសៀន (Arabic/Persian Unicode ដូចជា آی پی) សូម្បីតែ ១ តួឡើយ!
-   - សម្រាប់ពាក្យ 'ផ្ទៃ' ត្រូវសរសេរជាអក្សរខ្មែរថា 'ផ្ទៃ' (ហាមប្រើពាក្យវៀតណាម nền ដាច់ខាត)។
-   - ឈ្មោះប្រវត្តិសាស្ត្រខ្មែរត្រូវសរសេរជាអក្សរខ្មែរត្រឹមត្រូវ (ឧទាហរណ៍៖ ព្រះនាងជយរាជចូឌាមណី [ហាមសរសេរលាយអក្សរថៃ], ព្រះបាទជ័យវរ្ម័ន, ប្រាសាទតាព្រហ្ម, ប្រាសាទព្រះខ័ន)។
-   - ពាក្យបច្ចេកទេស (ដូចជា IP, DNS, Wi-Fi, MAC, RAM, CPU) ត្រូវសរសេរជាអក្សរខ្មែរ ហើយបើចង់បន្ថែមពាក្យអង់គ្លេស ត្រូវសរសេរជាអក្សរឡាតាំងក្នុងវង់ក្រចកតែប៉ុណ្ណោះ ដូចជា: 'អាសយដ្ឋាន អាយភី (IP Address)', 'អាសយដ្ឋាន យូអរអិល (URL)'។ ហាមបកប្រែជាអក្សរអារ៉ាប់ ឬភាសាបរទេសផ្សេងដាច់ខាត!
-3. ហាមសរសេរពាក្យខុសអក្ខរាវិរុទ្ធខ្មែរដាច់ខាត។
-4. សំណួរត្រូវតែមានន័យសមរម្យ ទំនង ស៊ីសង្វាក់គ្នា និងជាការពិតក្នុងសង្គមកម្ពុជា (ហាមបង្កើតសំណួរគ្មានន័យ ឬបង្កើតចម្លើយក្លែងក្លាយខុសពីច្បាប់ពិត)។
-5. ជម្រើសទាំង ៤ (Options): ត្រូវមានចម្លើយត្រឹមត្រូវពិតប្រាកដ ១ និងចម្លើយបោក ៣ ផ្សេងទៀតដែលសមហេតុផល ទំនងគួរឱ្យជឿ មិនមែនជាពាក្យផ្តេសផ្តាស។
-6. ហាមប្រើសញ្ញាសម្រង់ពីរជាន់ ("...") ក្នុងអត្ថបទសំណួរ ឬជម្រើសឡើយ ប្រសិនបើចង់សរសេរឈ្មោះ ឬពាក្យពិសេស សូមប្រើសញ្ញាសម្រង់ទោល ('...') ជំនួសវិញ ដើម្បីកុំឱ្យខូចទម្រង់ JSON។
+- កម្រិតវិញ្ញាសា / Level: {difficulty_label}
+- ទម្រង់វិញ្ញាសាគោលដៅ / Exam Style: {exam_format}
+{subtopic_directive}{fact_block}
+🛑 បទដ្ឋានគុណភាពវិញ្ញាសាប្រឡងដាច់ខាត (OFFICIAL EXAM RULES):
+1. **ភាសាខ្មែរស្តង់ដារផ្លូវការ៖** ប្រើភាសាខ្មែររដ្ឋបាល/វិជ្ជាជីវៈ ១០០% ត្រឹមត្រូវតាមវចនានុក្រមសម្តេចព្រះសង្ឃរាជ ជួន ណាត (ឧ. 'ចតុមុខ' មិនមែន 'ចតុម្មុខ', 'ក្រុមប្រឹក្សាធម្មនុញ្ញ' មិនមែន 'ក្រុមប្រឹក្សារដ្ឋធម្មនុញ្ញ')។
+2. **🛑 ហាមដាច់ខាតអក្សរបរទេស (NO FOREIGN SCRIPTS)៖** ហាមថៃ (U+0E00-U+0E7F) វៀតណាម (nền, đ, ơ, ư...) អារ៉ាប់/ភឺសៀន (آی پی) ឡាវ ភូមា ឬចិន សូម្បី ១ តួ។ ពាក្យបច្ចេកទេសបន្ថែមអង់គ្លេសដាក់ក្នុងវង់ក្រចកតែប៉ុណ្ណោះ ដូចជា 'អាសយដ្ឋាន អាយភី (IP Address)'។
+3. **សុក្រឹតភាពផ្លូវការ ១០០% (ZERO HALLUCINATION)៖**
+   - ហាមប្រឌិតលេខមាត្រា កាលបរិច្ឆេទ ឬឈ្មោះអ្នកនិពន្ធ។ បើមិនប្រាកដលេខមាត្រាជាក់លាក់ សូមសរសេរថា 'យោងតាមច្បាប់ស្ដីពី...' ជំនួសឱ្យការស្មានលេខមាត្រាខុស។
+   - ហាមដាក់ឈ្មោះមនុស្សតែម្នាក់ដែលមានងារពីរជាជម្រើសប្រជែងគ្នា (ដូចជា 'ព្រះបាទចន្ទរាជា' និង 'ព្រះបាទអង្គចន្ទទី១' ឬ 'ក្រមង៉ុយ' និង 'អ៊ូ ហៅ ង៉ុយ')។
+4. **រចនាសម្ព័ន្ធជម្រើស ៤ កម្រិតប្រឡង (Exam-Grade Distractors)៖**
+   - សំណួរត្រូវសួរដោយប្រើការគិតវិភាគ ឬស្ថានភាពករណីសិក្សា ហាមដាក់ពាក្យគន្លឹះនៃចម្លើយចូលក្នុងសំណួរ (ហាមសួរងាយពេកដូច 'ប្រទេសណាមានរាជធានីសិង្ហបុរី')។
+   - ជម្រើសទាំង ៤ ត្រូវស្ថិតក្នុងប្រភេទ ទម្រង់វេយ្យាករណ៍ និង **ប្រវែងប្រហាក់ប្រហែលគ្នា**។ ចម្លើយបោកទាំង ៣ ត្រូវទំនងជិតដូចចម្លើយពិតដើម្បីវាស់សមត្ថភាពបេក្ខជនពិតប្រាកដ (មិនមែនជម្រើសឆ្គង ឬសំណើចទេ)។
+   - ការពន្យល់ (`explanation`) ត្រូវសង្ខេបច្បាស់ដូចគន្លឹះដោះស្រាយវិញ្ញាសាប្រឡង (ប្រាប់មូលហេតុ/ច្បាប់/មាត្រាត្រឹមត្រូវ)។
+5. ហាមប្រើសញ្ញាសម្រង់ពីរជាន់ ("...") ក្នុងអត្ថបទសំណួរ ឬជម្រើសឡើយ ប្រសិនបើចង់សរសេរឈ្មោះ សូមប្រើសញ្ញាសម្រង់ទោល ('...')។
 
 ⚠️ ដែនកំណត់របស់ Telegram Poll:
-- សំណួរ (question): មិនឱ្យលើសពី ២០០ តួអក្សរ។
-- ជម្រើសនីមួយៗ (options): មិនឱ្យលើសពី ៧០ តួអក្សរ។
-- ការពន្យល់ (explanation): មិនឱ្យលើសពី ១៨០ តួអក្សរ ដោយពន្យល់ច្បាស់លាស់ពីមូលហេតុនៃចម្លើយត្រឹមត្រូវ។
+- សំណួរ (question): <= ២១០ តួអក្សរ។
+- ជម្រើសនីមួយៗ (options): <= ៧៥ តួអក្សរ។
+- ការពន្យល់ (explanation): <= ១៨០ តួអក្សរ។
 {exclusion_text}
 សូមបញ្ចេញជា STRICT JSON តែមួយគត់៖
 {{
-  "question": "ខ្លឹមសារសំណួរនៅទីនេះ?",
+  "question": "ខ្លឹមសារសំណួរស្ដង់ដារប្រឡងនៅទីនេះ?",
   "options": ["ជម្រើសទី ១", "ជម្រើសទី ២", "ជម្រើសទី ៣", "ជម្រើសទី ៤"],
-  "correct_option_id": 0,
-  "explanation": "ការពន្យល់យ៉ាងក្បោះក្បាយ..."
+  "correct_option_id": {random.randint(0, 3)},
+  "explanation": "ការពន្យល់តាមឯកសារផ្លូវការ..."
 }}
 """
 
@@ -827,8 +1027,8 @@ def generate_quiz(
     user_id: Optional[int] = None
 ) -> Dict[str, Any]:
     """
-    Generate a culturally authentic, non-repeating Khmer quiz question using Gemini API.
-    Uses a per-user shuffled subtopic deck, persistent history, and semantic deduplication.
+    Generate an official-exam standard, non-repeating Khmer quiz question using Gemini API.
+    Uses a per-user shuffled subtopic deck, verified fact anchors, and semantic deduplication.
     """
     api_key = get_gemini_api_key()
     if not api_key:
@@ -840,9 +1040,9 @@ def generate_quiz(
     history_items = get_user_history_items(user_id)
 
     preferred_model = get_preferred_model()
-    # Order models putting preferred model first, then remaining active models (cap at 3 fast attempts)
+    # Cascade through flagship Flash -> high-precision Flash -> fast Flash -> Lite backup
     models_to_try = [preferred_model] + [m for m in ACTIVE_MODELS if m != preferred_model]
-    models_to_try = models_to_try[:3]
+    models_to_try = models_to_try[:4]
 
     for model_name in models_to_try:
         try:
@@ -893,15 +1093,21 @@ def generate_quiz(
             # Auto-sanitize known historical slips & typos WITHOUT stripping unknown foreign characters yet
             candidate_quiz = sanitize_quiz_data(candidate_quiz, strip_foreign=False)
 
-            # STRICT PURITY CHECK: Reject any output that still contains Thai, Vietnamese, Arabic, Chinese, etc.
-            if not validate_quiz_khmer_purity(candidate_quiz):
-                logger.warning(f"Model '{model_name}' produced foreign characters! Rejecting output and retrying...")
+            # STRICT QUALITY & PURITY GATE: Reject foreign scripts, stacked vowels, glitched merges,
+            # self-answering stems, or extreme length giveaways
+            is_quality_ok, fail_reason = validate_quiz_quality(candidate_quiz)
+            if not is_quality_ok:
+                logger.warning(f"Model '{model_name}' failed Quality Gate ({fail_reason})! Rejecting and retrying...")
                 continue
+
+            # Shuffle options (A/B/C/D) before deduplication/persistence/delivery to eliminate position bias
+            candidate_quiz = shuffle_quiz_options(candidate_quiz)
+            shuffled_corr_idx = candidate_quiz["correct_option_id"]
 
             # SEMANTIC + ANSWER ANTI-DUPLICATION CHECK against latest user history
             latest_history = get_user_history_items(user_id)
             clean_new_q = candidate_quiz["question"].strip()
-            clean_new_ans = candidate_quiz["options"][correct_option_id].strip()
+            clean_new_ans = candidate_quiz["options"][shuffled_corr_idx].strip()
             if is_question_duplicate(clean_new_q, clean_new_ans, latest_history):
                 logger.info(
                     f"Generated question '{clean_new_q[:40]}...' is semantically/conceptually duplicate "

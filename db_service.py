@@ -57,7 +57,8 @@ DEFAULT_SETTINGS = {
     "GEMINI_MODEL": os.getenv("GEMINI_MODEL", "gemini-3.5-flash"),
     "AUTO_QUIZ_ENABLED": "false",
     "AUTO_QUIZ_INTERVAL_HOURS": "2",
-    "AUTO_QUIZ_CATEGORY": "📚 ចំណេះដឹងទូទៅ"
+    "AUTO_QUIZ_CATEGORY": "📚 ចំណេះដឹងទូទៅ",
+    "AUTO_NEXT_DISABLED_USERS": ""
 }
 
 # Seed Fallback Quizzes (Culturally localized Khmer quizzes covering all 9 categories)
@@ -176,13 +177,16 @@ class DatabaseService:
         self.is_connected = False
         self.connection_error: Optional[str] = None
         
-        # High-performance in-memory cache for settings & fallback bank (avoids Google Sheets 429 quota)
+        # High-performance in-memory cache for settings, users & fallback bank (avoids Google Sheets 429 quota)
         self._settings_cache: Dict[str, str] = {}
         self._settings_cache_time: float = 0.0
         self._SETTINGS_TTL: float = 120.0  # 120 seconds TTL
         self._fallback_cache: List[Dict[str, Any]] = []
         self._fallback_cache_time: float = 0.0
         self._FALLBACK_TTL: float = 60.0  # 60 seconds TTL
+        self._users_cache: List[Dict[str, Any]] = []
+        self._users_cache_time: float = 0.0
+        self._USERS_TTL: float = 25.0  # 25 seconds TTL
         
         # Connect & initialize
         self.connect()
@@ -386,86 +390,115 @@ class DatabaseService:
         return dict(self._settings_cache)
 
     # ==========================================================
-    # USER & SCORING HELPERS
+    # USER & SCORING HELPERS (CACHED & BATCHED)
     # ==========================================================
 
+    def _get_cached_users(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        """Return all users using a 25s in-memory cache to avoid redundant Google Sheets reads."""
+        if not self.is_connected or not self.spreadsheet:
+            return list(self._users_cache)
+
+        now = time.time()
+        if not force_refresh and self._users_cache and (now - self._users_cache_time) < self._USERS_TTL:
+            return [dict(u) for u in self._users_cache]
+
+        with _db_lock:
+            now = time.time()
+            if not force_refresh and self._users_cache and (now - self._users_cache_time) < self._USERS_TTL:
+                return [dict(u) for u in self._users_cache]
+            try:
+                ws = self.spreadsheet.worksheet("Users")
+                records = ws.get_all_records()
+                parsed = []
+                for r in records:
+                    uid = str(r.get("User_ID", "")).strip()
+                    if uid:
+                        parsed.append({
+                            "User_ID": uid,
+                            "Username": str(r.get("Username", "")),
+                            "Full_Name": str(r.get("Full_Name", "")),
+                            "Date_Joined": str(r.get("Date_Joined", "")),
+                            "Total_Played": int(r.get("Total_Played", 0) or 0),
+                            "Score": int(r.get("Score", 0) or 0)
+                        })
+                self._users_cache = parsed
+                self._users_cache_time = time.time()
+                return [dict(u) for u in parsed]
+            except Exception as e:
+                logger.warning(f"Error refreshing Users cache (using last snapshot): {e}")
+                return [dict(u) for u in self._users_cache]
+
     def register_user(self, user_id: int, username: str, full_name: str) -> bool:
-        """Register a user in the Users tab if not already registered."""
+        """Register a user in the Users tab if not already registered (single batch update)."""
         if not self.is_connected or not self.spreadsheet:
             return False
 
-        user_id_str = str(user_id)
+        user_id_str = str(user_id).strip()
+        uname = username or ""
+        fname = full_name or ""
+
+        # Fast-path check against warm cache if user exists and metadata unchanged
+        if self._users_cache and (time.time() - self._users_cache_time) < self._USERS_TTL:
+            for cu in self._users_cache:
+                if cu["User_ID"] == user_id_str and cu["Username"] == uname and cu["Full_Name"] == fname:
+                    return True
+
         with _db_lock:
             try:
                 ws = self.spreadsheet.worksheet("Users")
                 records = ws.get_all_records()
-                
-                # Check for existing user
+
                 for idx, r in enumerate(records, start=2):
                     if str(r.get("User_ID", "")).strip() == user_id_str:
-                        # User already registered, optionally update username/full_name if changed
-                        if (r.get("Username") != username) or (r.get("Full_Name") != full_name):
-                            ws.update_cell(idx, 2, username or "")
-                            ws.update_cell(idx, 3, full_name or "")
+                        if (str(r.get("Username", "")) != uname) or (str(r.get("Full_Name", "")) != fname):
+                            ws.update(values=[[uname, fname]], range_name=f"B{idx}:C{idx}")
+                        for cu in self._users_cache:
+                            if cu["User_ID"] == user_id_str:
+                                cu["Username"] = uname
+                                cu["Full_Name"] = fname
                         return True
 
-                # User is new, append row
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                ws.append_row([
-                    user_id_str,
-                    username or "",
-                    full_name or "",
-                    now_str,
-                    0,  # Total_Played
-                    0   # Score
-                ])
-                logger.info(f"Registered new user: {user_id_str} ({full_name})")
+                ws.append_row([user_id_str, uname, fname, now_str, 0, 0])
+                if self._users_cache:
+                    self._users_cache.append({
+                        "User_ID": user_id_str,
+                        "Username": uname,
+                        "Full_Name": fname,
+                        "Date_Joined": now_str,
+                        "Total_Played": 0,
+                        "Score": 0
+                    })
+                logger.info(f"Registered new user: {user_id_str} ({fname})")
                 return True
             except Exception as e:
                 logger.error(f"Error registering user {user_id}: {e}")
                 return False
 
     def get_user(self, user_id: int) -> Optional[Dict[str, Any]]:
-        """Fetch a specific user record by User_ID."""
-        if not self.is_connected or not self.spreadsheet:
-            return None
-
-        user_id_str = str(user_id)
-        with _db_lock:
-            try:
-                ws = self.spreadsheet.worksheet("Users")
-                records = ws.get_all_records()
-                for r in records:
-                    if str(r.get("User_ID", "")).strip() == user_id_str:
-                        return {
-                            "User_ID": str(r.get("User_ID", "")),
-                            "Username": str(r.get("Username", "")),
-                            "Full_Name": str(r.get("Full_Name", "")),
-                            "Date_Joined": str(r.get("Date_Joined", "")),
-                            "Total_Played": int(r.get("Total_Played", 0) or 0),
-                            "Score": int(r.get("Score", 0) or 0)
-                        }
-                return None
-            except Exception as e:
-                logger.error(f"Error getting user {user_id}: {e}")
-                return None
+        """Fetch a specific user record by User_ID using cached Users snapshot."""
+        user_id_str = str(user_id).strip()
+        for u in self._get_cached_users():
+            if u["User_ID"] == user_id_str:
+                return u
+        return None
 
     def update_user_score(self, user_id: int, is_correct: bool) -> Tuple[int, int]:
         """
-        Increment Total_Played (+1) and Score (+10 if is_correct else +0).
+        Increment Total_Played (+1) and Score (+10 if is_correct else +0) using a single batch write.
         Returns tuple of (new_total_played, new_score).
         """
         if not self.is_connected or not self.spreadsheet:
             return (0, 0)
 
-        user_id_str = str(user_id)
+        user_id_str = str(user_id).strip()
         points_to_add = 10 if is_correct else 0
 
         with _db_lock:
             try:
                 ws = self.spreadsheet.worksheet("Users")
                 records = ws.get_all_records()
-                
+
                 target_row = None
                 current_played = 0
                 current_score = 0
@@ -481,57 +514,89 @@ class DatabaseService:
                 new_score = current_score + points_to_add
 
                 if target_row:
-                    # Update Total_Played (Col 5) and Score (Col 6)
-                    ws.update_cell(target_row, 5, new_played)
-                    ws.update_cell(target_row, 6, new_score)
+                    # Single batch update for Col E (Total_Played) and Col F (Score)
+                    ws.update(values=[[new_played, new_score]], range_name=f"E{target_row}:F{target_row}")
                 else:
-                    # If user wasn't registered yet, register now
                     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     ws.append_row([user_id_str, "", "Anonymous", now_str, new_played, new_score])
+
+                # Synchronize in-memory cache immediately
+                found_in_cache = False
+                for cu in self._users_cache:
+                    if cu["User_ID"] == user_id_str:
+                        cu["Total_Played"] = new_played
+                        cu["Score"] = new_score
+                        found_in_cache = True
+                        break
+                if not found_in_cache and self._users_cache:
+                    self._users_cache.append({
+                        "User_ID": user_id_str,
+                        "Username": "",
+                        "Full_Name": "Anonymous",
+                        "Date_Joined": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "Total_Played": new_played,
+                        "Score": new_score
+                    })
 
                 return (new_played, new_score)
             except Exception as e:
                 logger.error(f"Error updating score for user {user_id}: {e}")
                 return (0, 0)
 
-    def get_top_leaderboard(self, limit: int = 10) -> List[Dict[str, Any]]:
-        """Fetch the top users sorted descending by Score."""
-        if not self.is_connected or not self.spreadsheet:
-            return []
+    def predict_and_queue_score_update(self, user_id: int, is_correct: bool) -> Tuple[int, int]:
+        """
+        Optimistically increment user score in memory in ~0ms so Auto-Next delivers
+        instantly, while persisting the batch update to Google Sheets in a daemon thread.
+        """
+        user_id_str = str(user_id).strip()
+        points = 10 if is_correct else 0
+
+        # Ensure cache is warm once
+        users = self._get_cached_users()
+        new_played = 1
+        new_score = points
 
         with _db_lock:
-            try:
-                ws = self.spreadsheet.worksheet("Users")
-                records = ws.get_all_records()
+            matched = False
+            for cu in self._users_cache:
+                if cu["User_ID"] == user_id_str:
+                    cu["Total_Played"] = int(cu.get("Total_Played", 0) or 0) + 1
+                    cu["Score"] = int(cu.get("Score", 0) or 0) + points
+                    new_played = cu["Total_Played"]
+                    new_score = cu["Score"]
+                    matched = True
+                    break
+            if not matched:
+                for u in users:
+                    if u["User_ID"] == user_id_str:
+                        new_played = u["Total_Played"] + 1
+                        new_score = u["Score"] + points
+                        break
 
-                users = []
-                for r in records:
-                    users.append({
-                        "User_ID": str(r.get("User_ID", "")),
-                        "Username": str(r.get("Username", "")),
-                        "Full_Name": str(r.get("Full_Name", "")),
-                        "Total_Played": int(r.get("Total_Played", 0) or 0),
-                        "Score": int(r.get("Score", 0) or 0)
-                    })
+        threading.Thread(
+            target=self.update_user_score,
+            args=(user_id, is_correct),
+            daemon=True
+        ).start()
+        return (new_played, new_score)
 
-                # Sort descending by Score, then Total_Played
-                users.sort(key=lambda x: (x["Score"], x["Total_Played"]), reverse=True)
+    def get_top_leaderboard(self, limit: int = 10) -> List[Dict[str, Any]]:
+        """Fetch the top users sorted descending by Score using cached Users snapshot."""
+        users = self._get_cached_users()
+        if not users:
+            return []
 
-                # Add Rank
-                for rank, u in enumerate(users, start=1):
-                    u["Rank"] = rank
-
-                return users[:limit]
-            except Exception as e:
-                logger.error(f"Error getting leaderboard: {e}")
-                return []
+        users.sort(key=lambda x: (x["Score"], x["Total_Played"]), reverse=True)
+        for rank, u in enumerate(users, start=1):
+            u["Rank"] = rank
+        return users[:limit]
 
     def get_user_rank_and_stats(self, user_id: int) -> Tuple[Optional[int], int, int]:
         """
         Get specific user's (Rank, Total_Played, Score).
         Returns (rank, total_played, score).
         """
-        user_id_str = str(user_id)
+        user_id_str = str(user_id).strip()
         leaderboard = self.get_top_leaderboard(limit=10000)
         for u in leaderboard:
             if u["User_ID"] == user_id_str:
@@ -539,29 +604,8 @@ class DatabaseService:
         return (None, 0, 0)
 
     def get_all_users(self) -> List[Dict[str, Any]]:
-        """Fetch all user records for broadcasting."""
-        if not self.is_connected or not self.spreadsheet:
-            return []
-
-        with _db_lock:
-            try:
-                ws = self.spreadsheet.worksheet("Users")
-                records = ws.get_all_records()
-                results = []
-                for r in records:
-                    uid = str(r.get("User_ID", "")).strip()
-                    if uid:
-                        results.append({
-                            "User_ID": uid,
-                            "Username": str(r.get("Username", "")),
-                            "Full_Name": str(r.get("Full_Name", "")),
-                            "Total_Played": int(r.get("Total_Played", 0) or 0),
-                            "Score": int(r.get("Score", 0) or 0)
-                        })
-                return results
-            except Exception as e:
-                logger.error(f"Error getting all users: {e}")
-                return []
+        """Fetch all user records for broadcasting & admin management."""
+        return self._get_cached_users()
 
     # ==========================================================
     # REQUESTS & FALLBACKS
@@ -586,13 +630,17 @@ class DatabaseService:
             try:
                 ws = self.spreadsheet.worksheet("Fallback_Quizzes")
                 clean_q = question.strip()
-                # Check for existing questions to prevent duplicates in the sheet
-                existing_questions = ws.col_values(2)
+                # Check warm fallback cache first before hitting Sheets API
+                if self._fallback_cache and (time.time() - self._fallback_cache_time) < self._FALLBACK_TTL:
+                    existing_questions = [q.get("Question", "") for q in self._fallback_cache]
+                else:
+                    existing_questions = ws.col_values(2)
+
                 if any(clean_q.lower() == str(eq).strip().lower() for eq in existing_questions):
                     logger.debug(f"Quiz already exists in sheet: '{clean_q[:40]}...'")
                     return False
 
-                ws.append_row([
+                new_row = [
                     category.strip(),
                     clean_q,
                     opt_a.strip(),
@@ -601,31 +649,25 @@ class DatabaseService:
                     opt_d.strip(),
                     int(correct_index),
                     explanation.strip()
-                ])
-                self._fallback_cache_time = 0.0  # invalidate fallback cache
+                ]
+                ws.append_row(new_row)
+                if self._fallback_cache:
+                    self._fallback_cache.append({
+                        "Category": new_row[0],
+                        "Question": new_row[1],
+                        "Option_A": new_row[2],
+                        "Option_B": new_row[3],
+                        "Option_C": new_row[4],
+                        "Option_D": new_row[5],
+                        "Correct_Index": new_row[6],
+                        "Explanation": new_row[7]
+                    })
+                else:
+                    self._fallback_cache_time = 0.0
                 logger.info(f"Successfully saved quiz to Google Sheet: '{clean_q[:40]}...'")
                 return True
             except Exception as e:
                 logger.error(f"Error adding quiz to sheet: {e}")
-                return False
-
-        with _db_lock:
-            try:
-                ws = self.spreadsheet.worksheet("Fallback_Quizzes")
-                ws.append_row([
-                    category.strip(),
-                    question.strip(),
-                    opt_a.strip(),
-                    opt_b.strip(),
-                    opt_c.strip(),
-                    opt_d.strip(),
-                    int(correct_index),
-                    explanation.strip()
-                ])
-                logger.info(f"Successfully added fallback quiz: '{question[:40]}...'")
-                return True
-            except Exception as e:
-                logger.error(f"Error adding fallback quiz: {e}")
                 return False
 
     def delete_fallback_quiz(self, question_text: str) -> bool:
@@ -663,6 +705,7 @@ class DatabaseService:
                         current_score = int(r.get("Score", 0) or 0)
                         new_score = max(0, current_score + score_delta)
                         ws.update_cell(idx, 6, new_score)
+                        self._users_cache_time = 0.0
                         return new_score
                 return None
             except Exception as e:
@@ -672,10 +715,19 @@ class DatabaseService:
     def get_user_profile(self, user_id: int) -> Dict[str, Any]:
         """
         Calculate and return user profile details including rank,
-        estimated accuracy percentage, and earned cultural badges.
+        estimated accuracy percentage, and earned cultural badges in a single cached pass.
         """
-        rank, played, score = self.get_user_rank_and_stats(user_id)
-        user_record = self.get_user(user_id)
+        user_id_str = str(user_id).strip()
+        leaderboard = self.get_top_leaderboard(limit=10000)
+        user_record = None
+        for u in leaderboard:
+            if u["User_ID"] == user_id_str:
+                user_record = u
+                break
+
+        rank = user_record["Rank"] if user_record else None
+        played = user_record["Total_Played"] if user_record else 0
+        score = user_record["Score"] if user_record else 0
 
         # Estimate correct answers (each correct is 10 points)
         correct_count = score // 10
@@ -784,6 +836,7 @@ class DatabaseService:
                 for idx, r in enumerate(records, start=2):
                     if str(r.get("User_ID", "")).strip() == user_id_str:
                         ws.delete_rows(idx)
+                        self._users_cache_time = 0.0
                         logger.info(f"Deleted user {user_id} from Users tab.")
                         return True
                 return False
@@ -803,8 +856,8 @@ class DatabaseService:
                 records = ws.get_all_records()
                 for idx, r in enumerate(records, start=2):
                     if str(r.get("User_ID", "")).strip() == user_id_str:
-                        ws.update_cell(idx, 5, 0)
-                        ws.update_cell(idx, 6, 0)
+                        ws.update(values=[[0, 0]], range_name=f"E{idx}:F{idx}")
+                        self._users_cache_time = 0.0
                         logger.info(f"Reset scores for user {user_id} to 0.")
                         return True
                 return False
@@ -825,7 +878,8 @@ class DatabaseService:
                     return True
                 num_rows = len(records)
                 zero_data = [[0, 0] for _ in range(num_rows)]
-                ws.update(f"E2:F{num_rows + 1}", zero_data)
+                ws.update(values=zero_data, range_name=f"E2:F{num_rows + 1}")
+                self._users_cache_time = 0.0
                 logger.info(f"Reset leaderboard scores for all {num_rows} users.")
                 return True
             except Exception as e:
@@ -969,7 +1023,7 @@ class DatabaseService:
                         break
 
                 if target_row:
-                    ws.update(f"B{target_row}:C{target_row}", [[payload, now_str]])
+                    ws.update(values=[[payload, now_str]], range_name=f"B{target_row}:C{target_row}")
                 else:
                     ws.append_row([user_id_str, payload, now_str])
                 return True
@@ -994,19 +1048,18 @@ class DatabaseService:
         if not self.is_connected or not self.spreadsheet:
             return stats
 
-        with _db_lock:
-            try:
-                users_ws = self.spreadsheet.worksheet("Users")
-                user_records = users_ws.get_all_records()
-                stats["total_users"] = len(user_records)
-                stats["total_questions_answered"] = sum(
-                    int(r.get("Total_Played", 0) or 0) for r in user_records
-                )
+        try:
+            user_records = self._get_cached_users()
+            stats["total_users"] = len(user_records)
+            stats["total_questions_answered"] = sum(
+                int(r.get("Total_Played", 0) or 0) for r in user_records
+            )
 
+            with _db_lock:
                 req_ws = self.spreadsheet.worksheet("Requests")
                 stats["total_requests"] = len(req_ws.get_all_records())
-            except Exception as e:
-                logger.error(f"Error calculating stats: {e}")
+        except Exception as e:
+            logger.error(f"Error calculating stats: {e}")
 
         return stats
 
